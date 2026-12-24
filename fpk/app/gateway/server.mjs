@@ -144,7 +144,10 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   const resources=new Map();
   for(const [path,file] of staticFiles)resources.set(base+path,await readFile(new URL('./site/'+file,import.meta.url)));
   const authorization=desk=>'Basic '+Buffer.from('wxdesk:'+desk.internalPassword).toString('base64');
-  let busy=false,failures=0,retryAt=0,generation=0;
+  let busy=false,generation=0;
+  // One scrypt operation at a time. A failed VPN login must never lock
+  // the administrator out of the fnOS desktop.
+  const ownerLimit={failures:0,retryAt:0},lanLimit={failures:0,retryAt:0};
   const sessions=new Map();
   let invitation;
   function endInvitation(state){
@@ -256,6 +259,9 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       return res.end(resources.get(path));
     }
     const proto=protocol(h);
+    const lanPassword=Boolean(h[forward]&&proto==='http'&&local&&account&&
+      privateV4(req.socket.remoteAddress)&&privateV4(req.socket.localAddress)&&
+      h.host===req.socket.localAddress+':'+forwardPort&&available(primary));
     if(method==='GET'&&url===api+'status'&&candidate&&!local&&(proto==='http'||!proto)){
       const check=lan.issue(h);
       if(!check)return fail(res,429,'内网验证请求过多，请稍后重试。');
@@ -282,6 +288,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         ...(unlocked&&profiles?{profileId:desk.id,profileName:desk.name,...(!h[forward]?{profiles:publicProfiles()}:{})}:{}),
         ...(unlocked&&available(desk)&&environment?{environment:environment.status(online)}:{}),
         ...(unlocked?{sessionCount:sessions.size,...(!h[forward]?{pairState:session.pairState}:{})}:{}),
+        ...(lanPassword?{lanPassword:true}:{}),
         setup:!h[forward]&&!account,allowHttp:(!h[forward]||h['x-forwarded-proto']==='http')&&local,
         forwardClient:Boolean(h[forward]),forwardMode,forwardPort:forwardMode==='off'?0:forwardPort,
         unlocked,expiresAt:unlocked?session.expiresAt:0,ready:unlocked&&online});
@@ -381,10 +388,14 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         }else closeOne(session);
         return json(res,200,{ok:true},{'Set-Cookie':name+'=; Path='+base+'; HttpOnly; SameSite=Strict; Max-Age=0'+(proto==='https'?'; Secure':'')});
       }
-      if(h[forward])return fail(res,403,'请在飞牛桌面完成绑定和解锁。');
-      if(![api+'setup',api+'unlock'].includes(url))return fail(res,404,'接口不存在。');
+      const direct=url===api+'lan-unlock';
+      if(direct&&!lanPassword)return fail(res,403,'仅限已完成设置的工作台通过可信内网或 OpenVPN 直连。');
+      if(!direct&&h[forward])return fail(res,403,'请在飞牛桌面完成绑定和解锁。');
+      if(!direct&&![api+'setup',api+'unlock'].includes(url))return fail(res,404,'接口不存在。');
+      if(direct&&Object.keys(body).length!==1)return fail(res,400,'请输入工作台密码。');
       if((url===api+'setup')===Boolean(account))return fail(res,409,'绑定状态已变化，请刷新。');
-      if(busy||retryAt>Date.now())return fail(res,429,'请稍后再试。连续输错密码会暂时锁定解锁功能。');
+      const limit=direct?lanLimit:ownerLimit;
+      if(busy||limit.retryAt>Date.now())return fail(res,429,'请稍后再试。连续输错密码会暂时锁定解锁功能。');
       const pw=body.password;
       if(typeof pw!=='string'||[...pw].length<6||[...pw].length>128 ||
         [/[a-z]/i,/\d/,/[^a-z\d]/i].filter(r=>r.test(pw)).length<2)return fail(res,400,'请使用 6–128 个字符，至少包含字母、数字和其他字符中的两类。');
@@ -394,7 +405,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         const hash=await derive(pw,Buffer.from(salt,'hex'),32,scryptOptions);
         if(account){
           if(!safeEqual(Buffer.from(account.hash,'hex'),hash)){
-            if(++failures>=5)retryAt=Date.now()+Math.min(600000,30000*2**(failures-5));
+            if(++limit.failures>=5)limit.retryAt=Date.now()+Math.min(600000,30000*2**(limit.failures-5));
             return fail(res,401,'密码错误，请重试。');
           }
         }else{
@@ -402,8 +413,9 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
           await writeFile(ownerFile,JSON.stringify(owner),{mode:0o600,flag:'wx',flush:true});
           account=owner;
         }
-        failures=retryAt=0;
+        limit.failures=limit.retryAt=0;
         if(epoch!==generation)return fail(res,401,'工作台已锁定，请重新解锁。');
+        if(direct&&!available(primary))return fail(res,409,'请在飞牛上检查微信 1 的存储位置。');
         return grant(res,h,proto);
       }finally{busy=false}
     }

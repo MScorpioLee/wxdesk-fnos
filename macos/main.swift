@@ -71,21 +71,21 @@ import WebKit
         window.setFrameOrigin(NSPoint(x:last.midX-window.frame.width/2,y:last.midY-window.frame.height/2))
         login.frame=NSRect(origin:.zero,size:ConnectView.size)
         window.contentView=login
-        login.code.stringValue=""
-        login.message(error)
+        login.reset(error)
         window.makeFirstResponder(login.address.stringValue.isEmpty ? login.address : login.code)
     }
     func begin(){
         guard joining==nil,web==nil else{return}
+        let password=login.usesPassword
+        let secret=password ? login.code.stringValue : login.code.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        login.code.stringValue=""
         do{
             let server=try Endpoint(login.address.stringValue)
-            let code=login.code.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
-            login.code.stringValue=""
-            login.message("正在验证工作台和一次性配对码…",pending:true)
+            login.message(password ? "正在核对内网入口并登录微信 1…" : "正在验证工作台和一次性配对码…",pending:true)
             joining=Task {
                 defer {joining=nil}
                 do{
-                    let cookie=try await Pairing.connect(server,code)
+                    let cookie=try await Pairing.connect(server,secret,password:password)
                     if Task.isCancelled {await Pairing.lock(server,cookie:cookie);return}
                     await enter(server,cookie:cookie)
                 }catch{
@@ -157,7 +157,7 @@ import WebKit
     func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error:Error){
         if view===web && (error as NSError).code != NSURLErrorCancelled {leave(humanError(error))}
     }
-    func webViewWebContentProcessDidTerminate(_ view:WKWebView){if view===web {leave("画面进程退出，请重新配对。")}}
+    func webViewWebContentProcessDidTerminate(_ view:WKWebView){if view===web {leave("画面进程退出，请重新连接。")}}
     func allowedDownload(_ url:URL?) -> Bool {
         guard let url, endpoint?.permits(url)==true else{return false}
         return url.path=="/app/wxdesk/api/files/download"

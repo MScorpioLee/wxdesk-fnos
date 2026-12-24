@@ -28,8 +28,38 @@ import WebKit
         capture(app.login,"entry.png")
         guard let bytes=try? Data(contentsOf:root.appendingPathComponent("config.json")),
               let config=(try? JSONSerialization.jsonObject(with:bytes)) as? [String:String],
-              let url=config["url"],let code=config["code"],url.hasPrefix("http://127.0.0.1:") else {fail("config")}
-        app.login.address.stringValue=url
+              let url=config["url"],let code=config["code"],url.hasPrefix("http://127.0.0.1:"),
+              let lan=config["lanUrl"],lan.hasPrefix("http://127.0.0.1:"),
+              let port=URL(string:lan)?.port else {fail("config")}
+        func address(_ value:String) {
+            app.login.address.stringValue=value
+            app.login.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:app.login.address))
+        }
+        func selectPassword() {
+            let control=app.login.method
+            guard control.isEnabled(forSegment:1) else {fail("password unavailable")}
+            control.selectedSegment=1
+            guard control.sendAction(control.action,to:control.target),app.login.usesPassword else {fail("method change")}
+        }
+        // UI-only checks, never issue network requests to these addresses.
+        address("10.8.0.9")
+        guard !app.login.usesPassword else {fail("default method")}
+        selectPassword()
+        app.login.code.stringValue="disposable"
+        for text in ["https://nas.example.test", "https://192.168.1.9", "http://203.0.113.1"] {
+            address(text)
+            guard !app.login.method.isEnabled(forSegment:1),!app.login.usesPassword,
+                  app.login.code.stringValue.isEmpty else {fail("external password gate")}
+        }
+        // The test adapter exits if the client sends a password on this route.
+        do {
+            _ = try await Pairing.connect(Endpoint(url),"simulated-only",password:true)
+            fail("unverified entry")
+        } catch let notice as Notice {
+            guard notice.errorDescription?.contains("未开放") == true else {fail("preflight")}
+        } catch {fail("preflight network")}
+        print("OK private IP and server capability required")
+        address(url)
         app.login.code.stringValue=code
         app.begin()
         await wait("native pairing"){
@@ -63,6 +93,27 @@ import WebKit
         app.disconnect()
         guard app.web==nil && app.login.code.stringValue.isEmpty else {fail("disconnect")}
         print("OK detached")
+        address(lan)
+        app.login.code.stringValue=code
+        selectPassword()
+        guard app.login.code.stringValue.isEmpty else {fail("credential carried across methods")}
+        app.login.code.stringValue=" 仅供测试 A1-\(port) "
+        app.begin()
+        guard app.login.code.stringValue.isEmpty else {fail("password retained")}
+        await wait("OpenVPN password and direct paired cookie"){
+            if app.web==nil && app.joining==nil {self.fail("LAN login")}
+            guard let direct=app.web else {return false}
+            let store=direct.configuration.websiteDataStore
+            let cookies=await store.httpCookieStore.allCookies()
+            return !store.isPersistent && cookies.contains(where:{$0.name=="wxdesk_lan_paired" && $0.isHTTPOnly})
+        }
+        await wait("direct desktop after password login"){
+            guard let direct=app.web else {return false}
+            let check="Boolean(document.querySelector('#workspace:not([hidden]) #screen iframe')?.contentDocument?.getElementById('mock-screen'))"
+            return (try? await direct.evaluateJavaScript(check)) as? Bool == true
+        }
+        app.disconnect()
+        guard app.login.code.stringValue.isEmpty && !app.login.usesPassword else {fail("password reset")}
         exit(0)
     }
 }

@@ -69,9 +69,11 @@ private final class ConnectButton: NSButton {
     }
 }
 
-@MainActor final class ConnectView: NSView {
+@MainActor final class ConnectView: NSView, NSTextFieldDelegate {
     let address = NSTextField()
     let code = NSSecureTextField()
+    let method = NSSegmentedControl(labels:["配对码","工作台密码"],trackingMode:.selectOne,target:nil,action:nil)
+    var usesPassword: Bool { method.selectedSegment == 1 }
     private let note = NSTextField(wrappingLabelWithString:"")
     private let button = ConnectButton()
     static let size=NSSize(width:790,height:510)
@@ -97,7 +99,7 @@ private final class ConnectButton: NSButton {
         label("聊天记录和附件留在飞牛上",x:12,y:415,width:288,height:26,size:14,color:0x396b60,center:true)
         let x:CGFloat=360,w:CGFloat=382
         label("连接飞牛",x:x,y:47,width:w,height:42,size:28,weight:.bold)
-        label("在飞牛的「微信工作台」点「连接设备」，获取地址和配对码。",x:x,y:99,width:w,height:50,size:14,color:0x586f6b)
+        label("在飞牛「微信工作台」点「连接设备」获取配对码。输入内网 IP 后，也可用工作台密码登录微信 1。",x:x,y:99,width:w,height:50,size:14,color:0x586f6b)
         func input(_ field:NSTextField, labelText:String, hint:String, y:CGFloat) {
             label(labelText,x:x,y:y,width:w,height:23,size:14,weight:.medium)
             let box=NSView(frame:NSRect(x:x,y:y+28,width:w,height:43))
@@ -116,7 +118,15 @@ private final class ConnectButton: NSButton {
             box.addSubview(field);addSubview(box)
         }
         input(address,labelText:"工作台地址",hint:"内网 IP 和端口，或 HTTPS 地址",y:157)
-        input(code,labelText:"一次性配对码",hint:"16 位，区分大小写",y:250)
+        input(code,labelText:"登录方式",hint:"16 位一次性配对码，区分大小写",y:250)
+        method.frame=NSRect(x:x+w-220,y:242,width:220,height:30)
+        method.setAccessibilityLabel("登录方式")
+        method.segmentStyle = .rounded
+        method.selectedSegmentBezelColor=teal
+        method.selectedSegment=0
+        method.target=self;method.action=#selector(changeMethod)
+        addSubview(method)
+        address.delegate=self
         address.nextKeyView=code
         address.target=self;address.action=#selector(nextField)
         code.target=self;code.action=#selector(go)
@@ -124,22 +134,45 @@ private final class ConnectButton: NSButton {
         note.font = .systemFont(ofSize:12.5)
         note.setAccessibilityLabel("连接提示")
         addSubview(note)
-        message(nil)
         button.title="连接工作台";button.isBordered=false;button.setButtonType(.momentaryChange)
         button.frame=NSRect(x:x,y:385,width:w,height:44)
         button.target=self;button.action=#selector(go);button.keyEquivalent="\r"
         addSubview(button)
         label("配对码两分钟内有效，外网连接必须使用 HTTPS。",x:x,y:449,width:w,height:29,size:12.5,color:0x607572,center:true)
+        reset()
     }
     required init?(coder:NSCoder){fatalError()}
+    // Credentials never carry across a change of address or login method.
+    func controlTextDidChange(_ notification:Notification){
+        if notification.object as? NSTextField === address {reset()}
+    }
+    func reset(_ error:String?=nil){
+        method.selectedSegment=0
+        updateField()
+        message(error)
+    }
+    private func updateField(){
+        code.stringValue=""
+        code.placeholderString=usesPassword ? "输入工作台密码，仅本次使用" : "16 位一次性配对码，区分大小写"
+        code.setAccessibilityLabel(usesPassword ? "工作台密码" : "一次性配对码")
+    }
+    @objc private func changeMethod(){
+        updateField()
+        message(nil)
+        window?.makeFirstResponder(code)
+    }
     @objc private func nextField(){window?.makeFirstResponder(code)}
     @objc private func go(){if button.isEnabled {action()}}
     func message(_ text:String?,pending:Bool=false){
-        note.stringValue=text ?? "内网 HTTP 未加密，请仅在可信网络使用。"
+        note.stringValue=text ?? (usesPassword
+            ? "HTTP 不加密密码。请核对 NAS 地址，仅在可信局域网或已连接的 OpenVPN 隧道内使用。"
+            : "内网 HTTP 未加密，请仅在可信网络使用。")
         note.textColor = text != nil && !pending ? .ink(0xb33822) : .ink(0x607572)
         button.title=pending ? "正在连接…" : "连接工作台"
         button.isEnabled = !pending
         button.needsDisplay=true
         address.isEditable = !pending;code.isEditable = !pending
+        method.isEnabled = !pending
+        method.setEnabled((try? Endpoint(address.stringValue))?.isLANHTTP == true,forSegment:1)
     }
 }

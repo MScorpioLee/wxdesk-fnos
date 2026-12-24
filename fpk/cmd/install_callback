@@ -11,11 +11,18 @@ fail() {
     exit 1
 }
 
-# Keep every data-directory operation under the application identity.
+# Reinstall can restore private metadata before the package user can manage
+# it. Only the fixed allowlist is inspected with privileges, never chat data.
 if (( EUID == 0 )); then
     uid=$(id -u docker-wxdesk) || fail '找不到应用专用用户。'
     gid=$(id -g docker-wxdesk) || fail '找不到应用专用组。'
     [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] || fail '应用用户不正确。'
+    helper="$(dirname -- "$0")/wxprivate.py"
+    [[ -f $helper && ! -L $helper && -O $helper ]] || fail '工作台权限检查程序缺失或属主异常。'
+    helper_mode=$(stat -c '%a' -- "$helper") || fail '无法核对权限检查程序。'
+    (( (8#$helper_mode & 022) == 0 )) || fail '权限检查程序不允许普通用户写入。'
+    /bin/bash "$(dirname -- "$0")/install_init" || exit 1
+    reason=$(/usr/bin/python3 -I -S -B "$helper" 2>&1) || fail "${reason:-工作台私有目录检查失败。}"
     export TRIM_UID="$uid" TRIM_GID="$gid"
     exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs /bin/bash "$0"
 fi
@@ -31,6 +38,17 @@ if (( EUID != 0 )) && [[ $uid != "$(id -u)" || $gid != "$(id -g)" ]]; then
 fi
 
 umask 077
+private_mode() {
+    local path=$1 expected=$2 mode
+    [[ ! -L $path && -O $path ]] || return 1
+    # Some volumes reject redundant chmod even on a retained private path.
+    if [[ $OSTYPE == darwin* ]]; then
+        mode=$(stat -f '%Lp' "$path") || return 1
+    else
+        mode=$(stat -c '%a' -- "$path") || return 1
+    fi
+    [[ $mode == "$expected" ]] || chmod "$expected" "$path"
+}
 # Keep the parent private even when the desktop image adjusts its HOME mode.
 for name in gateway profile internal transport mounts mounts/empty-profile mounts/empty-exchange; do
     dir="$root/$name"
@@ -38,7 +56,7 @@ for name in gateway profile internal transport mounts mounts/empty-profile mount
     if [[ ! -d $dir ]]; then
         mkdir -- "$dir" || fail '创建微信私有目录失败，请检查空间及应用用户权限。'
     fi
-    chmod 700 "$dir" || fail '无法限制微信私有目录的访问权限。'
+    private_mode "$dir" 700 || fail "工作台私有目录 $name 的属主或访问权限异常。请保留原数据。"
 done
 
 # Only create missing files. Reject a stale package identity or a damaged secret.
@@ -72,7 +90,7 @@ init_internal() {
     else
         grep -aFxq -- "$value" "$path" || fail '所选文件夹与已保留的资料不一致，请沿用原配置。'
     fi
-    chmod 600 "$path" || fail '无法限制内部服务配置的访问权限。'
+    private_mode "$path" 600 || fail "无法限制内部服务配置 $1 的访问权限。"
 }
 init_internal uid "$uid"
 init_internal gid "$gid"

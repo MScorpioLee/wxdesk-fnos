@@ -26,7 +26,9 @@ if [[ -e dist/$pkg ]]; then
 fi
 mv "$app" "dist/$pkg"
 cd dist
-archive=wxdesk-mac-arm64-0.2.0.zip
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$pkg/Contents/Info.plist")
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+archive=wxdesk-mac-arm64-$version.zip
 ditto -c -k --keepParent --norsrc "$pkg" "$tmp/$archive"
 mv "$tmp/$archive" "$archive"
 shasum -a 256 "$archive" > "$archive.sha256"

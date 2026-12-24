@@ -107,6 +107,7 @@ input:focus { border-color:var(--accent); box-shadow:0 0 0 3px #018a6d1a }
 #repeat { margin-top:17px }
 #error { margin:10px 0 0; color:#b32c2c; font-size:13px; overflow-wrap:anywhere }
 #error:empty { display:none }
+#switch-login { width:100%; min-height:42px; margin-top:8px; color:var(--accent); font-size:14px }
 .primary {
   width:100%;
   min-height:46px;

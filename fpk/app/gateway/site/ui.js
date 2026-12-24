@@ -8,6 +8,9 @@ const form = byId('auth');
 const password = byId('password');
 const confirmation = byId('confirmation');
 const submit = byId('submit');
+const switchLogin = byId('switch-login');
+let lanPassword = false;
+let passwordSelected = false;
 const help = byId('help');
 const pairButton = byId('pair');
 const pairDialog = byId('pair-dialog');
@@ -135,8 +138,11 @@ function showGate(nextMode, title, description) {
   mode = nextMode;
   workspace.hidden = true;
   gate.hidden = false;
-  const usePassword = !forwardClient && (mode === 'setup' || mode === 'unlock');
+  const usePassword = (!forwardClient && (mode === 'setup' || mode === 'unlock')) ||
+    (lanPassword && mode === 'lan-unlock');
   const useCode = forwardClient && mode === 'redeem';
+  switchLogin.hidden = !lanPassword || !(useCode || mode === 'lan-unlock');
+  switchLogin.textContent = useCode ? '改用工作台密码' : '改用一次性配对码';
   form.hidden = !usePassword && !useCode;
   byId('password-fields').disabled = byId('password-fields').hidden = !usePassword;
   pairInput.disabled = byId('code-field').hidden = !useCode;
@@ -148,14 +154,19 @@ function showGate(nextMode, title, description) {
 }
 
 function showAuth(setup) {
-  const next = forwardClient ? 'redeem' : setup ? 'setup' : 'unlock';
+  const next = forwardClient ? (lanPassword && passwordSelected ? 'lan-unlock' : 'redeem') : setup ? 'setup' : 'unlock';
+  switchLogin.hidden = !lanPassword;
   if (mode === next) return;
-  if (forwardClient) {
-    showGate(next, '连接微信工作台', '在飞牛桌面解锁微信工作台，点击「连接设备」，然后在这里输入配对码。');
+  if (next === 'redeem') {
+    showGate(next, '连接微信工作台', lanPassword
+      ? '输入「连接设备」生成的配对码。通过可信内网或 OpenVPN 访问微信 1 时，也可以改用工作台密码。'
+      : '请先在飞牛桌面解锁工作台并设置存储位置，点击「连接设备」，然后在这里输入配对码。');
     submit.textContent = '连接工作台';
     return;
   }
-  if (setup) {
+  if (next === 'lan-unlock') {
+    showGate(next, '通过内网连接微信 1', '请输入工作台密码，仅在可信局域网或已连接 OpenVPN 时使用。连接其他微信请使用配对码。');
+  } else if (setup) {
     showGate(next, '设置工作台密码', '将工作台绑定到当前飞牛管理员账号。请使用与飞牛登录密码不同的独立密码。');
   } else {
     showGate(next, '解锁微信工作台', '本端将在 30 分钟后自动锁定。锁定后，微信仍在 NAS 上运行。');
@@ -265,6 +276,8 @@ async function refresh() {
     const forwarding = ['auto', 'lan', 'proxy'].includes(status.forwardMode) ? status.forwardMode : 'off';
     if (client !== forwardClient || forwarding !== forwardMode || forwardPort !== status.forwardPort) closePair();
     forwardClient = client;
+    lanPassword = client && plain && allowHttp && status.lanPassword === true;
+    if (!lanPassword) passwordSelected = false;
     forwardMode = forwarding;
     forwardPort = status.forwardPort;
     const needsStorage = status.storageRequired === true ||
@@ -314,7 +327,8 @@ function validate() {
 async function write(action) {
   const locking = action === 'lock' || action === 'lock-all';
   if (posting || (plain && !allowHttp && !locking)) return;
-  if (action !== 'lock' && forwardClient !== (action === 'redeem')) return;
+  if (action !== 'lock' && forwardClient !== (action === 'redeem' || action === 'lan-unlock')) return;
+  if (action === 'lan-unlock' && !lanPassword) return;
   clearTimeout(pollTimer);
   ++requestId;
   posting = true;
@@ -353,9 +367,15 @@ async function write(action) {
   await refresh();
 }
 
+switchLogin.addEventListener('click', () => {
+  if (posting || !lanPassword || !forwardClient || !['redeem','lan-unlock'].includes(mode)) return;
+  passwordSelected = mode === 'redeem';
+  showAuth(false);
+  (passwordSelected ? password : pairInput).focus();
+});
 form.addEventListener('submit', event => {
   event.preventDefault();
-  if (form.hidden || gate.hidden || posting || !['setup', 'unlock', 'redeem'].includes(mode)) return;
+  if (form.hidden || gate.hidden || posting || !['setup', 'unlock', 'redeem', 'lan-unlock'].includes(mode)) return;
   const message = validate();
   if (message) {
     byId('error').textContent = message;

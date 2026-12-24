@@ -8,6 +8,7 @@ import {
 } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
 import { createGateway } from '../fpk/app/gateway/server.mjs';
 
 process.umask(0o077);
@@ -86,6 +87,9 @@ function localAdapter() {
     const host = loopback + ':' + server.address().port;
     const origin = 'http://' + host;
     const path = req.url.split('?')[0];
+    // The proxy has no password capability. Even an attempted password POST
+    // here is a failed client test. No request body is ever logged.
+    if (path === base + 'api/lan-unlock') return stop(1);
     if (!targetPort || req.socket.remoteAddress !== loopback || req.socket.localAddress !== loopback ||
         req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin) ||
         (req.method !== 'GET' && req.method !== 'POST') ||
@@ -145,6 +149,33 @@ function localAdapter() {
   return { server, connect(port) { targetPort = port; } };
 }
 
+// Only the test build accepts a loopback URL. Pass the real request stream
+// into the gateway's LAN handler with synthetic NAS and OpenVPN peers. Never
+// bind any interface other than loopback or connect to these synthetic IPs.
+function lanAdapter() {
+  let direct;
+  const server = createServer((req, res) => {
+    const port = server.address().port;
+    const host = loopback + ':' + port;
+    if (!direct || req.socket.remoteAddress !== loopback || req.socket.localAddress !== loopback ||
+        req.headers.host !== host || (req.headers.origin && req.headers.origin !== 'http://' + host) ||
+        !req.url.startsWith(base) || !['GET', 'POST', 'HEAD'].includes(req.method)) {
+      res.writeHead(403).end();
+      return;
+    }
+    const localAddress = '192.168.7.9';
+    const input = Readable.from(req, {objectMode: false});
+    input.url = req.url;
+    input.method = req.method;
+    input.socket = {localAddress, remoteAddress: '10.8.0.8'};
+    input.headers = {...req.headers, host: localAddress + ':' + port};
+    if (req.headers.origin) input.headers.origin = 'http://' + input.headers.host;
+    input.on('error', () => res.destroy());
+    direct.emit('request', input, res);
+  });
+  return {server, connect(handler) { direct = handler; }};
+}
+
 async function boot() {
   mkdirSync(stateDir);
   mkdirSync(join(shareRoot, '收件'), { recursive: true });
@@ -163,13 +194,18 @@ async function boot() {
 
   const adapter = localAdapter();
   const { port } = await listen(adapter.server);
+  const lan = lanAdapter();
+  const { port: lanPort } = await listen(lan.server);
   const gateway = await createGateway({
     stateDir, shareRoot, internalPassword, upstreamSocket,
-    forwardMode: 'auto', forwardPort: port,
+    forwardMode: 'auto', forwardPort: lanPort,
   });
   await listen(gateway, nasSocket);
   adapter.connect((await listen(gateway.forwardServer)).port);
-  const { cookie } = await ownerRequest('setup', { password: 'A1-' + randomBytes(24).toString('hex') });
+  lan.connect(gateway.makeLAN());
+  // Synthetic text deliberately has leading and trailing spaces. The fixture
+  // config contains only test URLs and a one-time code, never this password.
+  const { cookie } = await ownerRequest('setup', { password: ' 仅供测试 A1-' + lanPort + ' ' });
   if (!cookie) throw Error('Missing initial session');
   const { data: { code } } = await ownerRequest('pair', {}, cookie);
   if (!/^[A-Za-z0-9_-]{16}$/.test(code)) throw Error('Invalid fixture code');
@@ -179,7 +215,8 @@ async function boot() {
   const fd = openSync(output, 'wx', 0o600);
   try {
     outputId = fstatSync(fd);
-    writeFileSync(fd, JSON.stringify({ url: 'http://' + loopback + ':' + port + base, code }));
+    writeFileSync(fd, JSON.stringify({ url: 'http://' + loopback + ':' + port + base,
+      lanUrl: 'http://' + loopback + ':' + lanPort + base, code }));
   } finally {
     closeSync(fd);
   }
