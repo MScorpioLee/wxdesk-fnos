@@ -11,7 +11,16 @@ export function runtime({stateDir,storage,fd,channel}){
   const marker=join(stateDir,'environment-installed');
   let state={phase:'idle'},pending='',changed=Date.now(),disconnected=false,running=false;
   let resume=existsSync(marker);
-  const update=next=>{state=next;changed=Date.now()};
+  let memoryBytes,measuredAt,backgroundSample,withoutView=Date.now();
+  let streaming=false;
+  const update=next=>{
+    if(['checking','error','idle'].includes(next.phase)||next.started===true){
+      memoryBytes=backgroundSample=undefined;
+      withoutView=Date.now();
+    }
+    state=next;
+    changed=Date.now();
+  };
   function remember(){
     try{writeFileSync(marker,'1\n',{mode:0o600,flag:'wx'})}catch{}
   }
@@ -30,6 +39,19 @@ export function runtime({stateDir,storage,fd,channel}){
       pending=pending.slice(idx+1);
       try{
         const next=JSON.parse(line);
+        // Samples are independent of startup progress. They must not reset
+        // the stall timer or become a new state visible to paired clients.
+        if(next.phase==='usage'){
+          if(storage.available&&Number.isSafeInteger(next.memoryBytes)&&next.memoryBytes>=0){
+            memoryBytes=next.memoryBytes;
+            measuredAt=Date.now();
+            // Keep one sample in RAM so reconnecting doesn't erase the
+            // evidence of what the account used without a screen attached.
+            if(!streaming&&measuredAt-withoutView>=60000)
+              backgroundSample={bytes:memoryBytes,at:measuredAt};
+          }
+          continue;
+        }
         if(!phases.has(next.phase))throw Error();
         if(next.phase==='starting'&&next.started===true&&storage.available)remember();
         if(!running||next.phase==='error')update(next);
@@ -57,6 +79,16 @@ export function runtime({stateDir,storage,fd,channel}){
   timer.unref();
   return {
     install,
+    get phase(){return state.phase},
+    get memoryBytes(){return storage.available&&Date.now()-measuredAt<60000?memoryBytes:undefined},
+    setStreaming(active){
+      if(streaming&&!active)withoutView=Date.now();
+      streaming=active;
+    },
+    get backgroundSample(){
+      const age=Date.now()-backgroundSample?.at;
+      return storage.available&&age>=0&&age<1800000?backgroundSample:undefined;
+    },
     close(){clearInterval(timer);control.destroy()},
     status(ready){
       if(ready){

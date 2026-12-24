@@ -5,8 +5,7 @@ import {once} from 'node:events';
 import {join,relative,isAbsolute} from 'node:path';
 import {createGateway} from './server.mjs';
 import {forwarding} from './forwarding.mjs';
-import {runtime} from './environment.mjs';
-import {createStorage} from './storage.mjs';
+import {workspaces} from './workspaces.mjs';
 
 process.umask(0o077);
 async function listen(server, path, mode) {
@@ -59,9 +58,8 @@ async function boot(){
     const st=await lstat(path);
     if(!st.isDirectory()||st.uid!==process.getuid()||(st.mode&0o077)!==0)throw Error('Unsafe private directory');
   }
-  const storage=createStorage({dir,target,share});
-  const environment=runtime({stateDir,storage,fd:process.env.WXDESK_ENGINE_FD});
-  const app=await createGateway({stateDir,internalPassword,storage,environment,forwardMode:'auto',forwardPort,
+  const profiles=workspaces({dir,target,share,fd:process.env.WXDESK_ENGINE_FD});
+  const app=await createGateway({stateDir,internalPassword,profiles,forwardMode:'auto',forwardPort,
     forwardAddresses:()=>network.addresses(),upstreamSocket:join(transport,'desktop.sock')});
   const network=forwarding({port:forwardPort,proxy:app.forwardServer,makeLAN:app.makeLAN});
   let stopping=false;
@@ -86,7 +84,7 @@ async function boot(){
     await listen(app,join(target,'app.sock'),0o660);
   }catch(error){
     network.stop();
-    storage.stop();
+    profiles.close();
     control.close();
     throw error;
   }

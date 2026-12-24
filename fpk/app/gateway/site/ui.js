@@ -28,6 +28,11 @@ let allowHttp = false;
 let pollTimer;
 let requestId = 0;
 let stream;
+let paused = false;
+let backgroundTimer;
+const pauseScreen = byId('pause-screen');
+const screenRest = byId('screen-rest');
+const restMemory = byId('rest-memory');
 let controllerTab;
 let forwardClient = false;
 let forwardMode = 'off';
@@ -78,13 +83,28 @@ function resetForm() {
 }
 
 function removeStream(environment) {
+  clearTimeout(backgroundTimer);
+  pauseScreen.hidden = screenRest.hidden = true;
+  restMemory.textContent = '';
   stream?.remove();
   stream = undefined;
   byId('waiting').hidden = !!environmentPanel?.show(environment, forwardClient);
   byId('waiting-text').textContent = '正在等待微信桌面启动…';
 }
 
-function showSessions(count) {
+function suspendProfilePolling() {
+  // 切换会更新会话凭据，旧凭据发出的状态请求不能覆盖新账号。
+  clearTimeout(pollTimer);
+  ++requestId;
+}
+
+const profilePanel = window.createWxProfiles?.({api, refresh, fileSize, suspendProfilePolling, reload() {
+  suspendProfilePolling();
+  showGate('checking', '正在切换微信', '正在打开所选账号…');
+  location.reload();
+}});
+
+function showSessions(count, status) {
   const valid = Number.isSafeInteger(count) && count > 0;
   const toolbar = byId(mode === 'storage' ? 'storage-tools' : 'workspace-tools');
   if (valid && lockAll.parentElement !== toolbar) {
@@ -97,9 +117,12 @@ function showSessions(count) {
   byId('session-number').textContent = valid ? String(count) : '';
   sessionCount.title = valid ? '已解锁 ' + count + ' 个会话，按会话统计，同一设备可有多个会话。' : '';
   sessionCount.setAttribute('aria-label', valid ? '已解锁 ' + count + ' 个会话' : '');
+  if (status) profilePanel?.show(status, valid ? sessionCount : toolbar);
+  else profilePanel?.clear();
 }
 
 function showGate(nextMode, title, description) {
+  paused = false;
   if (mode === 'storage') folderSetup?.clear();
   closePair();
   showSessions();
@@ -152,7 +175,7 @@ function showStorage(status) {
   folderSetup.show({...status, forwardClient});
 }
 
-function showWorkspace(ready, environment) {
+function showWorkspace(ready, environment, profile) {
   if (mode === 'storage') folderSetup?.clear();
   if (mode !== 'open') resetForm();
   mode = 'open';
@@ -165,6 +188,16 @@ function showWorkspace(ready, environment) {
   }
   if (stream) return;
   environmentPanel?.clear();
+  if (paused || document.hidden) {
+    byId('waiting').hidden = true;
+    screenRest.hidden = !paused;
+    const bytes = profile?.memoryBytes;
+    restMemory.hidden = !Number.isSafeInteger(bytes) || bytes < 0;
+    restMemory.textContent = restMemory.hidden ? '' :
+      (profile.streaming ? '其他画面仍连接' : '后台运行') + ' · 容器内存 ' + fileSize(bytes);
+    return;
+  }
+  screenRest.hidden = true;
   // Selkies treats equal or missing tab IDs as a reconnect. A duplicated
   // browser tab may start with a copy of the original tab's sessionStorage.
   // Give this page its own ID and retain it for any reconnects on this page.
@@ -184,18 +217,42 @@ function showWorkspace(ready, environment) {
   stream.referrerPolicy = 'same-origin';
   stream.src = base + 'stream/';
   byId('screen').append(stream);
+  pauseScreen.hidden = false;
   byId('waiting').hidden = true;
 }
 
 // 以服务端会话为准。较早发出的状态请求不能覆盖随后的锁定或解锁操作。
+async function verifyPrivateRoute(status) {
+  const port = status.forwardPort;
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^\d+(?:\.\d+){3}$/.test(location.hostname)) return status;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6500);
+  try {
+    const url = 'http://' + location.hostname + ':' + port + base + 'api/lan-probe';
+    const check = await fetch(url, {method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+      headers: {'Content-Type':'text/plain'}, mode:'cors', referrerPolicy:'same-origin', signal:controller.signal,
+      body: JSON.stringify({challenge: status.lanCheck})});
+    if (check.ok) return await api('status');
+  } catch {} finally { clearTimeout(timer); }
+  return status;
+}
+
 async function refresh() {
   if (posting || mode === 'retry-lock') return;
   clearTimeout(pollTimer);
   const id = ++requestId;
   let delay = 30000;
   try {
-    const status = await api('status');
+    let status = await api('status');
     if (id !== requestId) return;
+    if (plain && !status.forwardClient && status.lanCheck) {
+      status = await verifyPrivateRoute(status);
+      if (id !== requestId) return;
+      if (!status.allowHttp) {
+        showGate('retry', '无法验证内网连接', '请确认局域网或 OpenVPN 能直连 NAS 的 ' + status.forwardPort + ' 端口，或使用 HTTPS 登录飞牛后再打开。');
+        return;
+      }
+    }
     allowHttp = status.allowHttp === true;
     if (plain && !allowHttp) {
       showGate('retry', '需要安全连接', '请通过 HTTPS 重新登录飞牛，再打开微信工作台。');
@@ -218,11 +275,13 @@ async function refresh() {
       showAuth(status.setup);
     } else {
       if (needsStorage) showStorage(status);
-      else showWorkspace(status.ready === true, status.environment);
-      showSessions(status.sessionCount);
+      else showWorkspace(status.ready === true, status.environment,
+        status.profiles?.find(p => p.id === status.profileId));
+      showSessions(status.sessionCount, status);
       if (mode === 'open') {
         if (!forwardClient) updatePairState(status.pairState);
         if (!status.ready || watchUntil > Date.now()) delay = 2500;
+        else if (paused && !document.hidden) delay = 12000;
         else if (status.sessionCount > 1) delay = 5000;
       }
     }
@@ -241,7 +300,7 @@ function validate() {
   }
   const value = password.value;
   const size = Array.from(value).length;
-  if (size < 12 || size > 128) return '密码长度应为 12 到 128 个字符。';
+  if (size < 6 || size > 128) return '密码长度应为 6 到 128 个字符。';
   if (mode === 'setup') {
     const kinds = [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9]/];
     if (kinds.filter(re => re.test(value)).length < 2) {
@@ -643,7 +702,23 @@ byId('confirm-lock-all').addEventListener('click', () => {
   lockDialog.close();
   write('lock-all');
 });
+pauseScreen.addEventListener('click', () => {
+  if (!stream || mode !== 'open') return;
+  paused = true;
+  removeStream();
+  byId('waiting').hidden = restMemory.hidden = true;
+  screenRest.hidden = false;
+  byId('resume-screen').focus();
+  refresh();
+});
+byId('resume-screen').addEventListener('click', () => {
+  if (!paused || mode !== 'open') return;
+  paused = false;
+  removeStream();
+  refresh();
+});
 byId('reconnect').addEventListener('click', () => {
+  paused = false;
   closePair();
   closeDrawer();
   removeStream();
@@ -663,6 +738,14 @@ document.addEventListener('fullscreenchange', () => {
   else changeIcon(fullscreen, 'expand', '全屏');
 });
 document.addEventListener('visibilitychange', () => {
+  clearTimeout(backgroundTimer);
+  if (document.hidden && stream) {
+    // Release only this view. The remote app, file transfers, session
+    // heartbeat and all other connected devices remain independent.
+    backgroundTimer = setTimeout(() => {
+      if (document.hidden && stream) removeStream();
+    }, 30000);
+  }
   if (!document.hidden && (mode === 'open' || mode === 'storage')) {
     updatePairTime();
     refresh();

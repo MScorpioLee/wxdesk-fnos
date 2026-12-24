@@ -205,6 +205,11 @@ header {
 }
 header .brand { font-size:15px; gap:7px }
 header .brand svg { width:25px; height:25px }
+.profile-admin .brand,.profile-paired .brand { display:none }
+#profile-context { display:flex; align-items:center; gap:8px; min-width:0 }
+#profiles { padding:4px 7px 4px 4px; font-size:14px; font-weight:600; min-height:34px }
+#profiles .icon { width:15px; height:15px; color:var(--muted) }
+#profile-current { max-width:14em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--accent); font-weight:600 }
 #session-count {
   margin-left:5px;
   border-radius:12px;
@@ -228,6 +233,12 @@ header .brand svg { width:25px; height:25px }
 #confirm-lock-all:hover { background:#923627 }
 #screen { position:relative; flex:1; min-height:0; display:grid; place-items:center }
 #screen iframe { position:absolute; inset:0; border:0; width:100%; height:100%; background:white }
+#screen-rest { padding:24px; text-align:center; max-width:410px; max-height:100%; overflow:auto }
+#screen-rest h2 { margin:14px 0 6px }
+#screen-rest p { font-size:14px; color:var(--muted); margin:5px 0 }
+#screen-rest #rest-memory { margin-top:14px; color:var(--accent); font-variant-numeric:tabular-nums }
+#resume-screen { width:auto; padding-inline:32px }
+@media (max-width:1020px) { #pause-screen span { display:none } }
 #waiting { display:flex; align-items:center; gap:10px; color:var(--muted); padding:16px }
 #waiting .spinner { flex:none }
 #environment {
@@ -320,6 +331,60 @@ dialog small { color:var(--muted); font-size:12px }
 dialog button { min-height:36px; padding:4px 9px }
 .file-line { display:flex; align-items:center; gap:10px }
 #close-help,#close-pair,#reload-files { margin-left:auto; color:var(--muted) }
+#profiles-dialog { width:min(470px,100% - 24px) }
+#close-profiles { margin-left:auto; color:var(--muted) }
+#profiles-memory { color:var(--accent); font-size:13px; font-weight:550; font-variant-numeric:tabular-nums }
+#profiles-list { margin:14px 0 6px; padding:0; overflow:auto; max-height:min(38dvh,290px); list-style:none }
+#profiles-list li {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto 58px;
+  gap:12px;
+  align-items:center;
+  padding:10px;
+  border-radius:10px;
+}
+#profiles-list [aria-current] { background:#eaf7f2 }
+#profiles-list bdi { font-size:15px; font-weight:550; overflow-wrap:anywhere }
+#profiles-list .profile-idle { display:block; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+#profiles-list span { display:grid; grid-template-columns:7px auto; align-items:center; column-gap:6px; font-size:12px; color:var(--muted) }
+#profiles-list .profile-memory { grid-column:2; font-variant-numeric:tabular-nums; white-space:nowrap; color:var(--ink) }
+#profiles-list span::before { content:""; width:7px; height:7px; border-radius:50%; background:#9cadaa }
+#profiles-list [data-state="online"]::before { background:#008d68 }
+#profiles-list [data-state="error"]::before { background:#bf453a }
+#profiles-list [data-state="installing"]::before,#profiles-list [data-state="starting"]::before { background:#d68a13 }
+#profiles-list strong,#profiles-list button { text-align:center; color:var(--accent); font-size:13px; font-weight:600 }
+#profiles-list strong { line-height:36px }
+#profiles-list button { border:1px solid #c6ded8 }
+#profile-form { margin:17px 0 12px; padding-top:15px; border-top:1px solid var(--line) }
+#profile-form > div { display:flex; align-items:center; gap:8px }
+#profile-name { min-width:0; min-height:42px }
+#profile-create { width:auto; margin:0; padding-inline:14px; font-size:14px; min-height:42px }
+#profile-rule { display:block; margin-top:6px }
+#profiles-error { color:#ab362b }
+#profiles-status:empty,#profiles-error:empty { display:none }
+.profiles-note { border-radius:9px; background:#f3f7f6; padding:10px 12px }
+@media (max-width:815px) {
+  #workspace .profile-admin #files span,#workspace .profile-admin #pair span,
+  #workspace .profile-admin #session-count > span { display:none }
+}
+@media (min-width:516px) and (max-width:630px) {
+  #workspace .profile-admin #profiles span { display:none }
+  #workspace .profile-admin #lock svg { display:none }
+  #workspace .profile-admin #profile-context { gap:3px }
+}
+@media (max-width:515px) {
+  #profile-context { flex:1 1 0 }
+  #workspace .profile-admin { flex-wrap:wrap; gap:2px }
+  #workspace .profile-admin .tools { flex:1 1 100%; justify-content:space-between }
+  #profiles-list li { gap:6px; padding:8px; grid-template-columns:minmax(0,1fr) auto 50px }
+  #profile-create { padding-inline:10px }
+}
+@media (max-width:400px) {
+  #storage .profile-admin #profiles span { display:none }
+}
+@media (max-width:365px) {
+  #profile-form > div { flex-direction:column; align-items:stretch }
+}
 #pair-dialog { width:min(480px,100% - 24px) }
 #pair-dialog p { font-size:13px; line-height:1.65 }
 #pair-dialog strong { color:var(--ink); font-weight:600 }

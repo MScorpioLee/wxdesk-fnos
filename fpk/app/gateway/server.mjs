@@ -1,6 +1,7 @@
 // fnOS authenticates the user before forwarding to the private Unix socket.
 // No third-party packages. This service does not parse chat content or store downloads.
 import http from 'node:http';
+import {lanChecks, restoreNativePort} from './lan.mjs';
 import { privateV4 } from './forwarding.mjs';
 export {privateV4};
 import { randomBytes, timingSafeEqual, scrypt } from 'node:crypto';
@@ -14,8 +15,8 @@ import { join } from 'node:path';
 const base='/app/wxdesk/', stream=base+'stream/', api=base+'api/';
 const derive=promisify(scrypt);
 const scryptOptions={N:131072,r:8,p:1,maxmem:192*1024*1024};
-const staticFiles=new Map([['','index.html'],['style.css','style.css'],['ui.js','ui.js'],['storage.js','storage.js'],['environment.js','environment.js'],['picker.js','picker.js']]);
-const types={'index.html':'text/html; charset=utf-8','ui.js':'text/javascript; charset=utf-8','storage.js':'text/javascript; charset=utf-8','environment.js':'text/javascript; charset=utf-8','picker.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'};
+const staticFiles=new Map([['','index.html'],['style.css','style.css'],['ui.js','ui.js'],['storage.js','storage.js'],['environment.js','environment.js'],['profiles.js','profiles.js'],['picker.js','picker.js']]);
+const types={'index.html':'text/html; charset=utf-8','ui.js':'text/javascript; charset=utf-8','storage.js':'text/javascript; charset=utf-8','environment.js':'text/javascript; charset=utf-8','profiles.js':'text/javascript; charset=utf-8','picker.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'};
 const lanError='仅在确认来源为局域网时允许 HTTP。请通过 HTTPS 登录飞牛后重新打开。';
 const security={
   'Cache-Control':'private, no-store, max-age=0',
@@ -102,23 +103,37 @@ export function forwardHeaders(h,peer,local,mode,port){
   h['x-real-ip']=peer;
   return protocol(h)==='http' && allowLanHttp(h);
 }
-export async function createGateway({stateDir,storage,environment,upstreamSocket,shareRoot,exchangeFolder='.',upstreamPort=3000,
+export async function createGateway({stateDir,storage:defaultStorage,environment:defaultEnvironment,upstreamSocket,profiles,shareRoot,exchangeFolder='.',upstreamPort=3000,
     internalPassword,lifetimeMs=30*60*1000,forwardMode='off',forwardPort=18790,forwardIP,forwardAddresses=()=>[]}){
   if(!['off','proxy','lan','auto'].includes(forwardMode)||!Number.isInteger(forwardPort)||forwardPort<1024||forwardPort>65535)
     throw Error('Invalid forwarding settings');
   if(!internalPassword || internalPassword.length<32)throw Error('missing service key');
+  const lan=lanChecks(()=>forwardMode==='auto'?forwardAddresses():[],forwardPort,base);
+  const httpOK=h=>allowLanHttp(h)||(!h[forward]&&lan.verified(h));
   const fixedExchange=shareRoot?createExchange(shareRoot,exchangeFolder):null;
   // Production connects to a single private socket. The loopback option supports the
   // standalone test harness only. Never use it as a fallback for a missing socket.
-  const target=upstreamSocket?{socketPath:upstreamSocket}:{host:'127.0.0.1',port:upstreamPort};
-  const available=()=>!storage||storage.available;
-  function hasTransport(){
-    if(!available())return false;
-    if(!upstreamSocket)return true;
+  const primary=profiles?.items.get('1')??{id:'1',name:'微信 1',storage:defaultStorage,environment:defaultEnvironment,upstreamSocket,internalPassword};
+  const available=desk=>!desk.storage||desk.storage.available;
+  const target=desk=>desk.upstreamSocket?{socketPath:desk.upstreamSocket}:{host:'127.0.0.1',port:upstreamPort};
+  function hasTransport(desk){
+    if(!available(desk))return false;
+    if(!desk.upstreamSocket)return !profiles;
     try{
-      const st=lstatSync(upstreamSocket);
+      const st=lstatSync(desk.upstreamSocket);
       return st.isSocket()&&st.uid===process.getuid();
     }catch{return false}
+  }
+  function publicProfiles(){
+    return [...profiles.items.values()].map(desk=>{
+      const {id,name,storage,environment}=desk;
+      const phase=environment?.phase;
+      const state=storage.status.storageRequired?'unconfigured':!available(desk)||phase==='error'?'error':
+        hasTransport(desk)&&(desk.online!==false||environment?.memoryBytes!==undefined)?'online':
+        phase==='starting'?'starting':phase&&phase!=='idle'?'installing':'idle';
+      return {id,name,state,memoryBytes:environment?.memoryBytes,backgroundSample:environment?.backgroundSample,
+        ...(state==='online'?{streaming:Boolean(desk.streams)}:{})};
+    });
   }
   let account;
   const ownerFile=join(stateDir,'owner.json');
@@ -128,7 +143,7 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
   }catch(e){ if(e.code!=='ENOENT')throw e; }
   const resources=new Map();
   for(const [path,file] of staticFiles)resources.set(base+path,await readFile(new URL('./site/'+file,import.meta.url)));
-  const authorization='Basic '+Buffer.from('wxdesk:'+internalPassword).toString('base64');
+  const authorization=desk=>'Basic '+Buffer.from('wxdesk:'+desk.internalPassword).toString('base64');
   let busy=false,failures=0,retryAt=0,generation=0;
   const sessions=new Map();
   let invitation;
@@ -146,15 +161,22 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
   }
   const closeAll=()=>{
     ++generation;
+    lan.clear();
     for(const s of sessions.values())closeOne(s);
   };
-  storage?.start(account?.uid,closeAll);
+  function startDesk(desk){
+    desk.storage?.start(account?.uid,()=>{
+      for(const s of sessions.values())if(s.desk===desk)closeOne(s);
+    });
+  }
+  for(const desk of profiles?.items.values()??[primary])startDesk(desk);
   function track(s,c){
     s.connections.add(c);
     c.once('close',()=>s.connections.delete(c));
     return c;
   }
   function expire(){
+    lan.expire();
     const now=Date.now();
     for(const s of sessions.values())if(now>=s.expiresAt||now-s.touched>100000)closeOne(s);
     if(invitation&&now>=invitation.expiresAt)endInvitation('expired');
@@ -180,36 +202,36 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
       if(input.length!==1)continue;
       const s=sessions.get(input[0].slice(prefix.length));
       if(!s||s.host!==h.host||s.proto!==scheme||s.forwardClient!==paired)continue;
-      if(scheme==='http'&&!allowLanHttp(h))return;
+      if(scheme==='http'&&!httpOK(h))return;
       if(Date.now()>=s.expiresAt||Date.now()-s.touched>100000){closeOne(s);return}
       return s;
     }
   }
-  function grant(res,h,proto){
+  function grant(res,h,proto,desk=primary,expiresAt=Date.now()+lifetimeMs){
     const previous=currentSession(h);
     if(previous)closeOne(previous);
     const token=randomBytes(32).toString('base64url');
     const forwardClient=Boolean(h[forward]);
     const name=cookieName(proto,forwardClient);
     sessions.set(token,{token,name,host:h.host,proto,forwardClient,controller:new AbortController(),
-      connections:new Set(),pairState:'none',expiresAt:Date.now()+lifetimeMs,touched:Date.now()});
+      desk,connections:new Set(),pairState:'none',expiresAt,touched:Date.now()});
     return json(res,200,{ok:true},{'Set-Cookie':name+'='+token+'; Path='+base+
       '; HttpOnly; SameSite=Strict'+(proto==='https'?'; Secure':'')});
   }
-  function upstream(req,ws=false){
+  function upstream(req,desk,ws=false){
     const headers={
       ...safeHeaders(req.headers,['accept','accept-language','content-type','content-length','range','if-range',
         'user-agent','content-range','upload-offset','upload-length','upload-metadata','tus-resumable',
         'x-file-name','x-file-size','x-file-path','x-upload-id','x-file-offset','x-file-type']),
-      host:'127.0.0.1:'+upstreamPort,authorization
+      host:'127.0.0.1:'+upstreamPort,authorization:authorization(desk)
     };
     if(ws)Object.assign(headers,{upgrade:'websocket',connection:'Upgrade',origin:'http://127.0.0.1:'+upstreamPort},
       safeHeaders(req.headers,['sec-websocket-key','sec-websocket-version','sec-websocket-protocol','sec-websocket-extensions']));
-    return http.request({...target,agent:false,path:req.url,method:req.method,headers});
+    return http.request({...target(desk),agent:false,path:req.url,method:req.method,headers});
   }
-  const ready=()=>new Promise(resolve=>{
-    if(!hasTransport())return resolve(false);
-    const probe=http.get({...target,agent:false,path:stream,headers:{host:'127.0.0.1:'+upstreamPort,authorization},timeout:2000},up=>{
+  const ready=desk=>new Promise(resolve=>{
+    if(!hasTransport(desk))return resolve(false);
+    const probe=http.get({...target(desk),agent:false,path:stream,headers:{host:'127.0.0.1:'+upstreamPort,authorization:authorization(desk)},timeout:2000},up=>{
       up.resume();resolve(up.statusCode===200);
     });
     probe.on('timeout',()=>probe.destroy()).on('error',()=>resolve(false));
@@ -219,30 +241,48 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
     if(!h[forward]&&url==='/healthz'&&method==='GET')return json(res,200,{ok:true,mode:upstreamSocket?'native':'standalone'});
     if(!allowed(h))return fail(res,403,'仅已绑定的飞牛管理员可以访问。首次使用需以管理员身份打开。');
     if(h['sec-fetch-site']==='cross-site')return fail(res,403,'请从飞牛桌面打开应用。');
-    // Refuse plaintext on the landing page as well as the stream and API.
-    if(h['x-forwarded-proto']==='http'&&!allowLanHttp(h))
+    const candidate=!h[forward]&&lan.candidate(h);
+    const shell=method==='GET'&&(url===api+'status'||resources.has(url.split('?')[0])||url===base.slice(0,-1));
+    const local=httpOK(h);
+    if(h['x-forwarded-proto']==='http'&&!local&&!(candidate&&shell))
       return fail(res,403,lanError);
     if(method==='GET'&&(url===base.slice(0,-1)||(h[forward]&&url==='/'))){
       res.writeHead(302,{Location:base,...security});return res.end();
     }
     if(method==='GET'&&resources.has(url.split('?')[0])){
       const path=url.split('?')[0];
-      res.writeHead(200,{...security,'Content-Security-Policy':policy,'Content-Type':types[staticFiles.get(path.slice(base.length))]});
+      const shellPolicy=candidate?policy.replace("connect-src 'self'", "connect-src 'self' http://"+candidate+':'+forwardPort+api+'lan-probe'):policy;
+      res.writeHead(200,{...security,'Content-Security-Policy':shellPolicy,'Content-Type':types[staticFiles.get(path.slice(base.length))]});
       return res.end(resources.get(path));
     }
     const proto=protocol(h);
-    if(proto==='invalid' || (proto==='http'&&!allowLanHttp(h)))return fail(res,403,lanError);
+    if(method==='GET'&&url===api+'status'&&candidate&&!local&&(proto==='http'||!proto)){
+      const check=lan.issue(h);
+      if(!check)return fail(res,429,'内网验证请求过多，请稍后重试。');
+      return json(res,200,{setup:false,unlocked:false,allowHttp:false,forwardClient:false,
+        lanCheck:check.challenge,forwardPort},{'Set-Cookie':check.cookie});
+    }
+    if(proto==='invalid'||(proto==='http'&&!local))return fail(res,403,lanError);
+    const active=currentSession(h);
+    const desk=active?.desk??primary;
+    const {storage,environment}=desk;
+    if(method==='GET'&&url===api+'profiles'){
+      if(!profiles||!active||h[forward])return fail(res,403,'请从飞牛桌面管理微信账号。');
+      return json(res,200,{profiles:publicProfiles()});
+    }
     if(method==='GET'&&url===api+'status'){
       if(storage?.status.storageError&&currentSession(h)&&!h[forward])await storage.refresh();
       const session=currentSession(h);
       if(session)session.touched=Date.now();
-      const online=Boolean(session)&&await ready();
+      const online=Boolean(session)&&await ready(desk);
+      if(session)desk.online=online;
       expire();
       const unlocked=Boolean(session)&&currentSession(h)===session;
       return json(res,200,{...(unlocked&&storage&&!h[forward]?storage.status:{}),
-        ...(unlocked&&available()&&environment?{environment:environment.status(online)}:{}),
+        ...(unlocked&&profiles?{profileId:desk.id,profileName:desk.name,...(!h[forward]?{profiles:publicProfiles()}:{})}:{}),
+        ...(unlocked&&available(desk)&&environment?{environment:environment.status(online)}:{}),
         ...(unlocked?{sessionCount:sessions.size,...(!h[forward]?{pairState:session.pairState}:{})}:{}),
-        setup:!h[forward]&&!account,allowHttp:(!h[forward]||h['x-forwarded-proto']==='http')&&allowLanHttp(h),
+        setup:!h[forward]&&!account,allowHttp:(!h[forward]||h['x-forwarded-proto']==='http')&&local,
         forwardClient:Boolean(h[forward]),forwardMode,forwardPort:forwardMode==='off'?0:forwardPort,
         unlocked,expiresAt:unlocked?session.expiresAt:0,ready:unlocked&&online});
     }
@@ -282,15 +322,28 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
       try{body=await parseBody(req)}catch{return fail(res,400,'请求格式错误。')}
       if(epoch!==generation)return fail(res,401,'工作台已锁定，请重试。');
       const session=currentSession(h);
+      if(url===api+'profiles'||url===api+'profiles/select'){
+        if(!profiles||h[forward]||!session)return fail(res,403,'请从飞牛桌面管理微信账号。');
+        if(Object.keys(body).length!==1)return fail(res,400,'账号参数无效。');
+        let selected;
+        if(url===api+'profiles'){
+          try{selected=profiles.add(body.name);startDesk(selected)}
+          catch{return fail(res,409,'添加失败，请确认名称不重复、长度在 1 到 20 个字符之间，并检查 NAS 存储空间。')}
+        }else selected=profiles.items.get(body.id);
+        if(!selected)return fail(res,404,'微信账号不存在，请刷新后重试。');
+        // Rotate only this browser's credential. Close its old streams,
+        // uploads and invitation without stopping the other desktop.
+        return grant(res,h,proto,selected,session.expiresAt);
+      }
       if(url===api+'environment'){
         if(h[forward]||!session)return fail(res,403,'请在飞牛桌面解锁后安装微信环境。');
         if(Object.keys(body).length)return fail(res,400,'安装请求不接受自定义参数。');
-        if(!available())return fail(res,409,'请先完成存储设置。');
+        if(!available(desk))return fail(res,409,'请先完成存储设置。');
         if(!environment||!environment.install())return fail(res,409,'请刷新查看当前安装进度。');
         return json(res,202,{ok:true});
       }
       if(url===api+'pair'){
-        if(h[forward]||forwardMode==='off'||!session||!available())return fail(res,403,'仅限已解锁的飞牛工作台生成配对码。');
+        if(h[forward]||forwardMode==='off'||!session||!available(desk))return fail(res,403,'仅限已解锁的飞牛工作台生成配对码。');
         if(session.expiresAt-Date.now()<120000)return fail(res,409,'会话即将结束，请锁定后重新解锁，再生成配对码。');
         const code=randomBytes(12).toString('base64url');
         const expiresAt=Date.now()+120000;
@@ -309,14 +362,15 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
       if(url===api+'redeem'){
         expire();
         const code=body?.code;
-        if(!h[forward]||!available()||!invitation||!account||
+        if(!h[forward]||!invitation||!available(invitation.owner.desk)||!account||
             typeof code!=='string'||!/^[-_a-zA-Z0-9]{16}$/.test(code)||!safeEqual(Buffer.from(code),Buffer.from(invitation.code))){
           if(h[forward]&&invitation&&++invitation.attempts>=8)endInvitation('expired');
           return fail(res,403,'配对码无效或已过期，请在飞牛工作台重新获取。');
         }
         // Consume exactly once before granting this device its own cookie.
+        const selected=invitation.owner.desk;
         endInvitation('used');
-        return grant(res,h,proto);
+        return grant(res,h,proto,selected);
       }
       if(url===api+'lock'||url===api+'lock-all'){
         if(!session)return fail(res,401,'当前会话已锁定。');
@@ -332,8 +386,8 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
       if((url===api+'setup')===Boolean(account))return fail(res,409,'绑定状态已变化，请刷新。');
       if(busy||retryAt>Date.now())return fail(res,429,'请稍后再试。连续输错密码会暂时锁定解锁功能。');
       const pw=body.password;
-      if(typeof pw!=='string'||[...pw].length<12||[...pw].length>128 ||
-        [/[a-z]/i,/\d/,/[^a-z\d]/i].filter(r=>r.test(pw)).length<2)return fail(res,400,'请使用 12–128 个字符，至少包含字母、数字和其他字符中的两类。');
+      if(typeof pw!=='string'||[...pw].length<6||[...pw].length>128 ||
+        [/[a-z]/i,/\d/,/[^a-z\d]/i].filter(r=>r.test(pw)).length<2)return fail(res,400,'请使用 6–128 个字符，至少包含字母、数字和其他字符中的两类。');
       busy=true;
       try{
         const salt=account?.salt||randomBytes(16).toString('hex');
@@ -356,10 +410,10 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
     if(!streamPath(url))return fail(res,404,'页面不存在。');
     const session=currentSession(h);
     if(!session)return fail(res,401,'请重新解锁。');
-    if(!hasTransport())return fail(res,503,'微信桌面正在启动，工作台文件功能仍可使用。');
+    if(!hasTransport(desk))return fail(res,503,'微信桌面正在启动，工作台文件功能仍可使用。');
     if(!['GET','HEAD'].includes(method))return fail(res,403,'仅允许读取桌面资源。');
     if(h['service-worker']==='script')return fail(res,403,'本应用不注册离线缓存。');
-    const out=track(session,upstream(req));
+    const out=track(session,upstream(req,desk));
     out.on('response',up=>{
       const headers=safeHeaders(up.headers,['content-type','content-length','content-disposition','content-range','content-encoding','accept-ranges','etag','last-modified','upload-offset','tus-resumable','cross-origin-opener-policy','cross-origin-embedder-policy','cross-origin-resource-policy']);
       if(up.headers.location?.startsWith(stream))headers.location=up.headers.location;
@@ -371,25 +425,42 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
     req.pipe(out);
   }
   function listener(tcp){
-    const accept=req=>!tcp||forwardHeaders(req.headers,req.socket.remoteAddress,req.socket.localAddress,forwardMode,forwardPort);
+    const accept=req=>{
+      if(!tcp){restoreNativePort(req.headers);return true}
+      return forwardHeaders(req.headers,req.socket.remoteAddress,req.socket.localAddress,forwardMode,forwardPort);
+    };
     const server=http.createServer({requestTimeout:600000,headersTimeout:15000},(req,res)=>{
+      if(tcp&&forwardMode==='auto'&&req.url===api+'lan-probe'&&req.method==='POST'){
+        if(req.headers['content-type']!=='text/plain')return fail(res,403,lanError);
+        parseBody(req).then(body=>{
+          if(!lan.prove(req,body.challenge))return fail(res,403,lanError);
+          return json(res,200,{ok:true},{'Access-Control-Allow-Origin':req.headers.origin,'Vary':'Origin'});
+        }).catch(()=>fail(res,400,lanError));
+        return;
+      }
       if(!accept(req))return fail(res,403,privateV4(req.socket.localAddress)?'请使用飞牛的局域网地址直连。':'转发服务要求同机 HTTPS 反向代理。');
       handle(req,res).catch(()=>{if(res.headersSent)res.destroy();else fail(res,500,'工作台暂时不可用，请检查应用私有目录权限和剩余空间。')});
     });
     server.on('upgrade',(req,client,head)=>{
       const h=req.headers;
       const session=accept(req)&&currentSession(h);
-      if(!session||req.method!=='GET'||!streamPath(req.url,true)||!h.origin||!hasTransport()||h['sec-fetch-site']==='cross-site'||h.upgrade?.toLowerCase()!=='websocket'){
+      if(!session||req.method!=='GET'||!streamPath(req.url,true)||!h.origin||!hasTransport(session.desk)||h['sec-fetch-site']==='cross-site'||h.upgrade?.toLowerCase()!=='websocket'){
         return client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       }
       track(session,client);
       client.on('error',()=>client.destroy());
-      const out=upstream(req,true);
+      const out=upstream(req,session.desk,true);
       out.on('error',()=>client.destroy()).on('response',up=>{up.destroy();client.destroy()});
       client.on('close',()=>out.destroy());
       out.on('upgrade',(reply,peer,extra)=>{
         if(client.destroyed||currentSession(h)!==session){peer.destroy();client.destroy();return}
         track(session,peer);
+        const desk=session.desk;
+        desk.streams=(desk.streams||0)+1;
+        desk.environment?.setStreaming?.(true);
+        peer.once('close',()=>{
+          if(--desk.streams===0)desk.environment?.setStreaming?.(false);
+        });
         peer.on('error',()=>peer.destroy());
         peer.on('close',()=>client.destroy());client.on('close',()=>peer.destroy());
         const lines=['HTTP/1.1 101 Switching Protocols','Upgrade: websocket','Connection: Upgrade'];
@@ -407,6 +478,6 @@ export async function createGateway({stateDir,storage,environment,upstreamSocket
   server.forwardServer=forwardMode==='off'?null:listener(true);
   if(forwardMode==='auto')server.makeLAN=()=>listener(true);
   server.on('wxdesk:lock',closeAll);
-  server.on('close',()=>{clearInterval(clock);closeAll();environment?.close();storage?.stop()});
+  server.on('close',()=>{clearInterval(clock);closeAll();if(profiles)profiles.close();else{defaultEnvironment?.close();defaultStorage?.stop()}});
   return server;
 }

@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/app/wxdesk/style.css">
   <script src="/app/wxdesk/storage.js" defer></script>
   <script src="/app/wxdesk/environment.js" defer></script>
+  <script src="/app/wxdesk/profiles.js" defer></script>
   <script src="/app/wxdesk/ui.js" defer></script>
 </head>
 <body>
@@ -74,7 +75,7 @@
             <input id="password" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required aria-describedby="rule error">
             <button type="button" id="reveal" title="显示密码" aria-label="显示密码"><svg class="icon" aria-hidden="true"><use href="#show"/></svg></button>
           </div>
-          <p id="rule" hidden>12–128 个字符，英文字母、数字、其他字符至少选两类。</p>
+          <p id="rule" hidden>6–128 个字符，英文字母、数字、其他字符至少选两类。</p>
           <div id="repeat" hidden>
             <label for="confirmation">确认密码</label>
             <input id="confirmation" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="error">
@@ -102,7 +103,7 @@
     </header>
     <section class="storage-card" id="storage-setup" aria-labelledby="storage-title">
       <h1 id="storage-title">选择 NAS 存储位置</h1>
-      <p>请选择或新建三个不同的父文件夹，彼此不能包含。保存后，工作台会在每个位置自动创建下方标明的子文件夹。</p>
+      <p>请为当前微信选择或新建三个独立的父文件夹，彼此不能包含，也请勿与其他账号共用。保存后，工作台会在每个位置自动创建下方标明的子文件夹。</p>
       <form id="storage-form" autocomplete="off">
         <div class="storage-row">
           <div>
@@ -148,10 +149,19 @@
   <main id="workspace" hidden>
     <header>
       <div class="brand"><svg aria-hidden="true"><use href="#logo"/></svg>微信工作台</div>
+      <div id="profile-context" hidden>
+        <button id="profiles" type="button" aria-label="我的微信" title="我的微信" aria-haspopup="dialog" aria-controls="profiles-dialog" hidden>
+          <svg aria-hidden="true" width="24" height="24"><use href="#logo"/></svg>
+          <span>我的微信</span>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <bdi id="profile-current"></bdi>
+      </div>
       <span id="session-count" role="status" hidden><span>已解锁 </span><b id="session-number"></b> 个会话</span>
       <div id="workspace-tools" class="tools">
         <button id="pair" title="连接设备" aria-label="连接设备" aria-haspopup="dialog" aria-controls="pair-dialog" hidden><svg class="icon" aria-hidden="true"><use href="#devices"/></svg><span>连接设备</span></button>
         <button id="files" title="收发文件" aria-label="收发文件" aria-haspopup="dialog" aria-controls="help"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg><span>收发文件</span></button>
+        <button id="pause-screen" title="暂停本端画面，微信继续运行" aria-label="暂停本端画面" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 7v10m6-10v10" stroke-width="3"/><circle cx="12" cy="12" r="10"/></svg><span>暂停画面</span></button>
         <button id="reconnect" title="重新连接" aria-label="重新连接"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg></button>
         <button id="fullscreen" title="全屏" aria-label="全屏" hidden><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></button>
         <button id="lock" title="仅锁定本端，其他会话可继续使用"><svg class="icon" aria-hidden="true"><use href="#padlock"/></svg>锁定本端</button>
@@ -159,6 +169,13 @@
       </div>
     </header>
     <section id="screen" aria-label="微信远程窗口">
+      <div id="screen-rest" hidden>
+        <svg aria-hidden="true" width="56" height="56"><use href="#logo"/></svg>
+        <h2>已暂停本端画面</h2>
+        <p>微信仍在 NAS 上运行。你可以继续收发文件，其他设备不受影响。</p>
+        <p id="rest-memory" hidden></p>
+        <button id="resume-screen" class="primary">恢复画面</button>
+      </div>
       <div id="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span id="waiting-text">正在等待微信桌面启动…</span></div>
       <section id="environment" aria-labelledby="environment-title" hidden>
         <div class="environment-card">
@@ -204,6 +221,7 @@
         <h2 id="pair-title">连接设备</h2>
         <button id="close-pair" title="关闭" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
       </div>
+      <p id="pair-scope" hidden>此配对码只能连接「<strong><bdi id="pair-profile"></bdi></strong>」。如需连接其他账号，请先在「我的微信」中切换。</p>
       <div id="pair-block" hidden>
         <div>一次性配对码<span id="pair-time"></span></div>
         <code id="pair-code" dir="ltr"></code>
@@ -258,6 +276,27 @@
       <button id="more-files" hidden>显示更多</button>
     </dialog>
   </main>
+  <dialog id="profiles-dialog" aria-labelledby="profiles-title">
+    <div class="file-line">
+      <h2 id="profiles-title">我的微信</h2>
+      <button id="close-profiles" title="关闭" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+    </div>
+    <p>每个账号在独立容器中运行。切换后，其他已启动的微信会继续运行。</p>
+    <p id="profiles-memory" hidden></p>
+    <ul id="profiles-list" aria-label="微信账号"></ul>
+    <small>所有设备断开画面满 1 分钟后记录后台内存，保留最近 30 分钟内的最后一次读数。登录状态以微信窗口为准。</small>
+    <form id="profile-form" autocomplete="off" novalidate>
+      <label for="profile-name">添加微信账号</label>
+      <div>
+        <input id="profile-name" type="text" required placeholder="账号别名，如工作微信" aria-describedby="profile-rule profiles-error" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <button id="profile-create" class="primary" type="submit">添加并切换</button>
+      </div>
+      <small id="profile-rule">别名为 1–20 个字符，不能包含斜杠、反斜杠或控制字符。</small>
+      <p id="profiles-status" role="status"></p>
+      <p id="profiles-error" role="alert"></p>
+    </form>
+    <p class="profiles-note">新账号需要单独设置三个存储目录并扫码登录。每多开一个微信都会占用更多 NAS 内存，建议先试用 2 个账号。</p>
+  </dialog>
   <dialog id="lock-all-dialog" aria-labelledby="lock-all-title" aria-describedby="lock-all-note">
     <h2 id="lock-all-title">锁定全部会话？</h2>
     <p id="lock-all-note">本端和其他所有已解锁的会话都将断开，配对码也会失效。微信仍在 NAS 上运行。</p>

@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from contextlib import closing, suppress
+from dataclasses import dataclass
 
 CMD = Path(__file__).resolve().parent
 if __name__ == '__main__':
@@ -25,6 +26,9 @@ from wximage import ensure_image, ImageError
 
 NAME = 'wxdesk-weixin'
 LABEL = 'org.wxdesk.managed'
+PROFILE = 'org.wxdesk.profile'
+PROBE_INTERVAL = 8
+USAGE_INTERVAL = 16
 PREFIX = '/v1.41/containers/'
 INVALID_STORAGE = '存储授权或目录已变化，请在飞牛检查挂载和应用权限。'
 
@@ -39,6 +43,10 @@ class LocalEngine(http.client.HTTPConnection):
         self.sock.connect('/var/run/docker.sock')
 
 
+class EngineUnavailable(ImageError):
+    """A transient API refusal is not evidence that a running desktop stopped."""
+
+
 def call(connect, method, path, payload=None, ok=(200,), timeout=12):
     with closing(connect(timeout)) as conn:
         body = None if payload is None else json.dumps(payload).encode()
@@ -46,6 +54,8 @@ def call(connect, method, path, payload=None, ok=(200,), timeout=12):
         with closing(conn.getresponse()) as response:
             data = response.read(2**20)
             if response.status not in ok:
+                if method == 'GET':
+                    raise EngineUnavailable('Docker 暂时无法查询微信容器状态，请稍后重试。')
                 if response.status == 409:
                     raise ImageError('容器名已被占用，请检查 NAS 上原有的微信工作台。')
                 if b'no space left' in data.lower():
@@ -60,21 +70,71 @@ def valid_id(value):
     return value
 
 
-def managed(connect):
-    info = call(connect, 'GET', NAME + '/json', ok=(200, 404))
+def container_name(profile):
+    if not isinstance(profile, str) or not re.fullmatch('[1-9][0-9]?', profile):
+        raise ImageError('微信账号编号无效。')
+    return NAME if profile == '1' else NAME + '-' + profile
+
+
+@dataclass(frozen=True)
+class Owned:
+    key: str
+    profile: str
+    mounts: tuple
+
+
+def managed(connect, profile, mounts, key=None):
+    """Check ownership against immutable bindings, even after the lease expires."""
+    name = container_name(profile)
+    info = call(connect, 'GET', (valid_id(key) if key else name) + '/json', ok=(200, 404), timeout=3)
     if not info:
         return None
-    if info.get('Name') != '/' + NAME or (info.get('Config', {}).get('Labels') or {}).get(LABEL) != '1':
-        raise ImageError('已存在同名容器，请先确认原微信工作台是否仍在运行。')
-    return valid_id(info.get('Id'))
+    labels = info.get('Config', {}).get('Labels') or {}
+    # 0.2.4 had a single managed container and no profile label.
+    if (info.get('Name') != '/' + name or labels.get(LABEL) != '1' or
+            labels.get(PROFILE, '1') != profile or (key and info.get('Id') != key)):
+        raise ImageError('同名容器不属于当前微信账号，已停止操作。')
+    # Inspect reports live mounts by Destination and RW. A not-yet-started
+    # container can have only the original HostConfig mount declarations.
+    actual = info.get('Mounts') or info.get('HostConfig', {}).get('Mounts') or []
+    wanted = {dest: (str(path), ro) for path, dest, ro in mounts}
+    for mount in actual:
+        dest = mount.get('Destination', mount.get('Target'))
+        readonly = not mount['RW'] if 'RW' in mount else mount.get('ReadOnly', False)
+        if (mount.get('Type') != 'bind' or
+                wanted.pop(dest, None) != (mount.get('Source'), readonly)):
+            raise ImageError('微信容器的挂载来源与当前账号不符，已停止操作。')
+    if wanted:
+        raise ImageError('微信容器的挂载不完整，已停止操作。')
+    valid_id(info.get('Id'))
+    return info
 
 
-def retire(connect, container):
-    # Only an identified app-owned container. Never force, delete volumes,
-    # remove images, or do any global cleanup.
-    key = valid_id(container)
-    call(connect, 'POST', key + '/stop?t=40', ok=(204, 304, 404), timeout=44)
-    call(connect, 'DELETE', key, ok=(204, 404))
+def retire(connect, owner):
+    # Recheck by full ID before either mutation. Never delete volumes, images
+    # or foreign containers, including after a rename during shutdown.
+    key = valid_id(owner.key)
+    if managed(connect, owner.profile, owner.mounts, key):
+        call(connect, 'POST', key + '/stop?t=40', ok=(204, 304, 404), timeout=44)
+        if managed(connect, owner.profile, owner.mounts, key):
+            call(connect, 'DELETE', key, ok=(204, 404), timeout=5)
+
+
+def memory_bytes(connect, key):
+    """Linux container working set, including the desktop and video encoder."""
+    try:
+        sample = call(connect, 'GET', valid_id(key) + '/stats?stream=false&one-shot=true', timeout=3)
+        if sample.get('id', key) != key:
+            return None
+        memory = sample.get('memory_stats') or {}
+        stats = memory.get('stats') or {}
+        used = memory.get('usage')
+        cached = stats.get('total_inactive_file', stats.get('inactive_file'))
+        if type(used) is int and type(cached) is int and 0 <= cached <= used:
+            return used - cached
+    except (OSError, http.client.HTTPException, ImageError, ValueError, AttributeError, RecursionError):
+        pass  # Metrics are optional and cannot change this account's lifecycle.
+    return None
 
 
 def checked_dir(path, uid, private=True):
@@ -90,25 +150,43 @@ def allowed_volume(path):
             and all(not p.startswith(('@', '.')) for p in path.parts[2:]))
 
 
-def mount_sources(var, share, uid):
+def account_dir(var, profile):
+    container_name(profile)
+    return var if profile == '1' else var / 'accounts' / profile
+
+
+def private_value(path, uid):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as data:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or
+                info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 128):
+            raise ImageError(INVALID_STORAGE)
+        return data.read(129).decode('ascii').removesuffix('\n')
+
+
+def mount_sources(var, share, uid, profile='1'):
     # Resolve only the package's two designated links, verify local, package-
     # owned leaves and the renewable lease. The container rechecks dev:ino
     # before starting its init, and exits when the lease is no longer valid.
     try:
+        var = account_dir(var, profile)
+        if profile != '1':
+            checked_dir(var.parent, uid)
+            checked_dir(var, uid)
         for item in ['internal', 'mounts', 'transport']:
             checked_dir(var / item, uid)
-        lease = var / 'internal/mounts.ready'
-        fd = os.open(lease, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as data:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_size > 128:
-                raise ImageError(INVALID_STORAGE)
-            stamp, home_id, box_id = data.read(129).decode('ascii').split()
+        internal = var / 'internal'
+        if (private_value(internal / 'uid', uid) != str(uid) or
+                private_value(internal / 'gid', uid) != str(pwd.getpwuid(uid).pw_gid) or
+                not re.fullmatch('[0-9a-f]{64}', private_value(internal / 'password', uid))):
+            raise ImageError(INVALID_STORAGE)
+        stamp, home_id, box_id = private_value(internal / 'mounts.ready', uid).split()
         if not 0 <= time.time() - int(stamp) <= 50:
             raise ImageError(INVALID_STORAGE)
         home, box = (Path(os.readlink(var / 'mounts' / key)) for key in ('profile', 'exchange'))
         if home.parent == var / 'profile':
-            legacy = (box == share or box.parent == share)
+            legacy = profile == '1' and (box == share or box.parent == share)
             if not legacy or box.resolve(strict=True) != box or not box.is_dir():
                 raise ImageError(INVALID_STORAGE)
             info = box.lstat()
@@ -126,130 +204,259 @@ def mount_sources(var, share, uid):
         raise ImageError(INVALID_STORAGE) from exc
 
 
-def desktop(image, var, share, uid):
-    home, box = mount_sources(var, share, uid)
-    def bind(src, dest, readonly):
-        return {'Type': 'bind', 'Source': str(src), 'Target': dest, 'ReadOnly': readonly}
-    mounts = [bind(CMD / 'weixin-start.sh', '/opt/wxdesk-start.sh', True),
-              bind(CMD / 'mounts.sh', '/opt/wxdesk-mounts.sh', True),
-              bind(var / 'internal', '/run-wxdesk', True),
-              bind(var / 'transport', '/wxdesk-transport', False),
-              bind(home, '/config', False), bind(box, '/exchange', False)]
-    return {'Image': image, 'Labels': {LABEL: '1'},
+def bindings(var, share, uid, profile):
+    home, box = mount_sources(var, share, uid, profile)
+    root = account_dir(var, profile)
+    return ((CMD / 'weixin-start.sh', '/opt/wxdesk-start.sh', True),
+            (CMD / 'mounts.sh', '/opt/wxdesk-mounts.sh', True),
+            (root / 'internal', '/run-wxdesk', True),
+            (root / 'transport', '/wxdesk-transport', False),
+            (home, '/config', False), (box, '/exchange', False))
+
+
+def desktop(image, mounts, profile):
+    binds = [{'Type': 'bind', 'Source': str(src), 'Target': dest, 'ReadOnly': ro}
+             for src, dest, ro in mounts]
+    return {'Image': image, 'Labels': {LABEL: '1', PROFILE: profile},
             'Entrypoint': ['/bin/bash', '/opt/wxdesk-start.sh'], 'Cmd': [],
             'Env': json.loads((CMD / 'desktop.json').read_text(encoding='utf8')),
-            'HostConfig': {'Mounts': mounts, 'Init': False, 'ShmSize': 1024**3,
+            'HostConfig': {'Mounts': binds, 'Init': False, 'ShmSize': 1024**3,
                            'RestartPolicy': {'Name': 'no'},
                            'LogConfig': {'Type': 'json-file', 'Config': {'max-size':'4m','max-file':'2'}}}}
 
 
-def launch(connect, publish, stopping, var, share, uid):
-    mount_sources(var, share, uid)
-    previous = managed(connect)
-    image = ensure_image(connect, publish, stopping)
+def launch(connect, publish, stopping, var, share, uid, profile='1', image_for=None, reserve=None):
+    mounts = bindings(var, share, uid, profile)
+    if reserve:
+        reserve(profile, mounts)
+    previous = managed(connect, profile, mounts)
+    image = image_for(publish, stopping) if image_for else ensure_image(connect, publish, stopping)
     if stopping():
         return None
     publish({'phase': 'starting', 'message': '正在准备存储挂载和微信桌面…'})
-    if previous and managed(connect) == previous:
-        retire(connect, previous)
+    if previous:
+        retire(connect, Owned(previous['Id'], profile, mounts))
     if stopping():
         return None
-    spec = desktop(image, var, share, uid)
-    created = call(connect, 'POST', 'create?name=' + NAME, spec, ok=(201,), timeout=40)
-    key = valid_id(created.get('Id'))
+    if mounts != bindings(var, share, uid, profile):
+        raise ImageError(INVALID_STORAGE)
+    spec = desktop(image, mounts, profile)
+    created = call(connect, 'POST', 'create?name=' + container_name(profile), spec, ok=(201,), timeout=40)
+    owner = Owned(valid_id(created.get('Id')), profile, mounts)
     try:
+        if not stopping() and managed(connect, profile, mounts, owner.key):
+            call(connect, 'POST', owner.key + '/start', ok=(204, 304), timeout=30)
+            return owner
         if not stopping():
-            call(connect, 'POST', key + '/start', ok=(204, 304), timeout=30)
-            return key
+            raise ImageError('微信容器在启动前已失效，请重试。')
     except Exception:
         with suppress(Exception):
-            retire(connect, key)
+            retire(connect, owner)
         raise
-    retire(connect, key)
+    retire(connect, owner)
     return None
 
 
-def supervise(conn, child, var, share, uid, connect=LocalEngine):
-    # One anonymous socketpair, inherited by the dropped-privilege gateway.
-    # Input is exactly two constant lines. No user-supplied parameters.
-    stopping = threading.Event()
-    desktop_id = None
-    def publish(event):
-        try:
-            conn.sendall(json.dumps(event, ensure_ascii=False).encode() + b'\n')
-        except OSError:
-            stopping.set()
-    def release():
-        nonlocal desktop_id
-        if desktop_id:
-            retire(connect, desktop_id)
-            desktop_id = None
+class SharedImage:
+    """Only one digest pull at a time. A paused subscriber leaves the others running."""
+    def __init__(self, connect):
+        self.connect = connect
+        self.lock = threading.Lock()
+        self.active = None
 
-    def job():
-        nonlocal desktop_id
+    def get(self, publish, stopping):
+        with self.lock:
+            job = self.active
+            if job is None or job.done.is_set() or job.cancelled.is_set():
+                job = self.active = Pull(self.connect)
+                job.listeners.add(publish)
+                threading.Thread(target=job.run, daemon=True).start()
+            else:
+                with job.lock:
+                    job.listeners.add(publish)
+                    if job.last:
+                        publish(job.last)
         try:
-            desktop_id = launch(connect, publish, stopping.is_set, var, share, uid)
-            if desktop_id and not stopping.is_set():
-                publish({'phase':'starting','started':True,'message':'微信容器已启动，正在等待桌面连接…'})
-        except ImageError as exc:
-            publish({'phase':'error','message':str(exc)})
-        except (OSError, http.client.HTTPException):
-            publish({'phase':'error','message':'无法连接 NAS 的 Docker 服务。请在应用中心安装并启用 Docker 后重试。'})
-        except Exception:
-            publish({'phase':'error','message':'环境准备未完成，请检查 Docker 和存储设置后重试。'})
+            while not job.done.wait(0.25):
+                if stopping():
+                    return None
+            if job.error:
+                raise job.error
+            return job.result
+        finally:
+            with self.lock, job.lock:
+                job.listeners.discard(publish)
+                if not job.listeners:
+                    job.cancelled.set()
 
-    next_probe = time.monotonic() + 4
-    worker = None
-    pending = b''
-    conn.settimeout(1.0)
-    try:
-        while child.poll() is None:
+
+class Pull:
+    def __init__(self, connect):
+        self.connect = connect
+        self.listeners = set()
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.done = threading.Event()
+        self.last = self.result = self.error = None
+
+    def broadcast(self, event):
+        with self.lock:
+            self.last = event
+            for publish in self.listeners:
+                publish(event)
+
+    def run(self):
+        try:
+            self.result = ensure_image(self.connect, self.broadcast, self.cancelled.is_set)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.done.set()
+
+
+class Account:
+    """One serial lifecycle per profile. Pause and shutdown never block the command reader."""
+    def __init__(self, profile, supervisor):
+        self.profile = profile
+        self.supervisor = supervisor
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.cancelled = threading.Event()
+        self.cancelled.set()
+        self.worker = threading.Thread(target=self.run, name='wxdesk-' + profile, daemon=True)
+        self.worker.start()
+
+    def request(self, install):
+        with self.lock:
+            if not install:
+                self.cancelled.set()
+            elif self.cancelled.is_set():
+                self.cancelled = threading.Event()
+                self.wake.set()
+
+    def run(self):
+        host = self.supervisor
+        while self.wake.wait():
+            with self.lock:
+                self.wake.clear()
+                cancel = self.cancelled
+            if host.closed.is_set():
+                return
+            if cancel.is_set():
+                continue
+            def publish(event):
+                if not cancel.is_set():
+                    host.publish(self.profile, event)
+            owner = None
+            message = None
             try:
-                block = conn.recv(64)
-            except socket.timeout:
-                if desktop_id and not worker.is_alive() and time.monotonic() >= next_probe:
-                    next_probe = time.monotonic() + 8
+                owner = launch(host.connect, publish, cancel.is_set, host.var, host.share, host.uid,
+                               self.profile, host.images.get, host.reserve)
+                if owner and not cancel.is_set():
+                    publish({'phase': 'starting', 'started': True, 'message': '微信容器已启动，正在等待桌面连接…'})
+                next_usage = 0
+                while owner and not cancel.wait(PROBE_INTERVAL):
                     try:
-                        info = call(connect, 'GET', valid_id(desktop_id) + '/json', ok=(200,404), timeout=3)
-                    except (ImageError, OSError, ValueError, http.client.HTTPException):
+                        info = managed(host.connect, self.profile, owner.mounts, owner.key)
+                    except (EngineUnavailable, OSError, http.client.HTTPException, ValueError):
                         continue
-                    status = info.get('State') or {}
+                    status = (info or {}).get('State') or {}
                     if not status.get('Running'):
+                        owner = None  # retain the stopped container for diagnostics
                         message = ('NAS 可用内存不足，微信容器已退出。' if status.get('OOMKilled')
                                    else '微信容器已退出，请检查 Docker 日志及存储授权后重试。')
-                        publish({'phase':'error','message':message})
-                        # A stopped app-owned container is retained for diagnostics.
-                        desktop_id = None
+                    elif not cancel.is_set() and time.monotonic() >= next_usage:
+                        next_usage = time.monotonic() + USAGE_INTERVAL
+                        usage = memory_bytes(host.connect, owner.key)
+                        if usage is not None:
+                            publish({'phase': 'usage', 'memoryBytes': usage})
+            except ImageError as exc:
+                message = str(exc)
+            except (OSError, http.client.HTTPException):
+                message = '无法连接 NAS 的 Docker 服务。请在应用中心安装并启用 Docker 后重试。'
+            except Exception:
+                message = '环境准备未完成，请检查 Docker 和存储设置后重试。'
+            finally:
+                if owner:
+                    with suppress(Exception):
+                        retire(host.connect, owner)
+                host.release(self.profile)
+                with self.lock:
+                    report = message and not cancel.is_set()
+                    cancel.set()
+                    if report:
+                        host.publish(self.profile, {'phase': 'error', 'message': message})
+
+
+class Supervisor:
+    def __init__(self, conn, connect, var, share, uid):
+        self.conn, self.connect, self.var, self.share, self.uid = conn, connect, var, share, uid
+        self.images = SharedImage(connect)
+        self.closed = threading.Event()
+        self.sending = threading.Lock()
+        self.lock = threading.Lock()
+        self.active = {}
+
+    def publish(self, profile, event):
+        with self.sending:
+            if self.closed.is_set():
+                return
+            try:
+                self.conn.sendall(json.dumps({**event, 'profileId': profile}, ensure_ascii=False).encode() + b'\n')
+            except OSError:
+                self.closed.set()
+
+    def reserve(self, profile, mounts):
+        # The profiles have separate secrets and sockets. Never permit two
+        # simultaneous desktops on the same database, even via an alias.
+        paths = {src for src, dest, _ in mounts if dest in ('/config', '/exchange')}
+        ids = {(info.st_dev, info.st_ino) for info in (p.stat() for p in paths)}
+        with self.lock:
+            for active_paths, active_ids in self.active.values():
+                if ids & active_ids or any(a in b.parents or b in a.parents for a in paths for b in active_paths):
+                    raise ImageError('该资料或收发目录已由其他微信账号使用，请选择独立目录。')
+            self.active[profile] = paths, ids
+
+    def release(self, profile):
+        with self.lock:
+            self.active.pop(profile, None)
+
+
+def supervise(conn, child, var, share, uid, connect=LocalEngine):
+    host = Supervisor(conn, connect, var, share, uid)
+    accounts = {}
+    pending = bytearray()
+    conn.settimeout(1.0)
+    try:
+        while not host.closed.is_set() and child.poll() is None:
+            try:
+                block = conn.recv(1024)
+            except socket.timeout:
                 continue
             if not block:
                 break
-            pending += block
-            if len(pending) > 128:
-                break
-            while b'\n' in pending:
-                action, pending = pending.split(b'\n', 1)
-                if action == b'pause':
-                    stopping.set()
-                    if worker:
-                        worker.join(4)
-                    if not worker or not worker.is_alive():
-                        with suppress(Exception):
-                            release()
-                elif action == b'install':
-                    if worker and worker.is_alive():
-                        publish({'phase':'error','message':'上一次环境任务还在结束，请稍后重试。'})
-                        continue
-                    stopping.clear()
-                    worker = threading.Thread(target=job, daemon=True)
-                    worker.start()
-                else:
-                    return
+            for byte in block:
+                if byte != 10:
+                    if len(pending) < 32:
+                        pending.append(byte)
+                    continue
+                action = re.fullmatch(rb'(install|pause)(?: ([1-9][0-9]?))?', bytes(pending))
+                pending.clear()
+                if not action:
+                    continue
+                profile = (action[2] or b'1').decode('ascii')
+                if action[1] == b'install' and profile not in accounts:
+                    accounts[profile] = Account(profile, host)
+                if profile in accounts:
+                    accounts[profile].request(action[1] == b'install')
     finally:
-        stopping.set()
-        if worker:
-            worker.join(5)
-        with suppress(Exception):
-            release()
+        host.closed.set()
+        for account in accounts.values():
+            account.request(False)
+            account.wake.set()
+        deadline = time.monotonic() + 55
+        for account in accounts.values():
+            account.worker.join(max(0, deadline - time.monotonic()))
         if child.poll() is None:
             with suppress(subprocess.TimeoutExpired):
                 child.wait(timeout=4)

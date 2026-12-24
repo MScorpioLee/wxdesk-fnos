@@ -54,7 +54,7 @@ async function listen(server) {
 }
 
 // The upstream records only requests received over this test's loopback port.
-async function fixture(t) {
+async function fixture(t, environment) {
   const stateDir = await mkdtemp(join(tmpdir(), 'wxdesk-test-'));
   const password = 'A1-' + randomBytes(24).toString('base64url');
   const internalPassword = randomBytes(32).toString('base64url');
@@ -73,7 +73,7 @@ async function fixture(t) {
   });
   const backend = await listen(upstream);
   const start = async () => listen(await createGateway({
-    stateDir, upstreamPort: backend.port, internalPassword, lifetimeMs: 120000,
+    stateDir, upstreamPort: backend.port, internalPassword, lifetimeMs: 120000, environment,
   }));
   let gateway;
   t.after(async () => {
@@ -154,14 +154,31 @@ test('status and initial setup require a numeric fnOS administrator identity', a
 });
 
 test('setup enforces origin, JSON, request header and password length', async t => {
-  const { send, post, setup, password } = await fixture(t);
+  const { send, post, password } = await fixture(t);
   for (const headers of [
     { Origin: undefined }, { Origin: 'https://other.test' },
     { 'X-Wxdesk': undefined }, { 'X-Wxdesk': '0' }, { 'Content-Type': 'text/plain' },
   ]) denied(await post('setup', { password }, headers));
   denied(await send('api/setup', { method: 'POST', body: '{' }));
-  for (const size of [11, 129]) denied(await post('setup', { password: '1' + 'a'.repeat(size - 1) }));
-  await setup();
+  for (const invalid of ['Abc12', 'abcd🔒', 'abcdef', '123456', '!!!!!!', '1' + 'a'.repeat(128)]) {
+    const response = await post('setup', { password: invalid });
+    assert.equal(response.status, 400);
+    assert.match(JSON.parse(response.body).error, /6–128/);
+  }
+  accepted(await post('setup', { password: '1' + 'a'.repeat(127) }));
+});
+
+test('a six-character password can set up and unlock the same workbench after locking', async t => {
+  const { send, post } = await fixture(t);
+  const password = 'Abcd12';
+  const first = sessionCookie(await post('setup', { password }));
+  accepted(await post('lock', {}, { Cookie: first }));
+  denied(await send('stream/', { headers: { Cookie: first } }));
+  assert.equal((await post('unlock', { password: 'Abc12' })).status, 400);
+  assert.equal((await post('unlock', { password: '123456' })).status, 400);
+  const Cookie = sessionCookie(await post('unlock', { password }));
+  assert.notEqual(Cookie, first);
+  accepted(await send('stream/', { headers: { Cookie } }));
 });
 
 test('the first administrator stays bound after restart and the password is not stored in cleartext', async t => {
@@ -241,6 +258,27 @@ test('WebSocket upgrade requires the right origin and cookie, lock disconnects t
   denied(await connect({ Cookie }));
   denied(await send('stream/', { headers: { Cookie } }));
   assert.equal(received.length, 1);
+});
+
+test('one of two connected screens can detach without putting the other in background',async t=>{
+  const changes=[];
+  const environment={setStreaming(value){changes.push(value)}, close(){}};
+  const {send,setup,received}=await fixture(t,environment);
+  const Cookie=await setup();
+  const connect=async()=> (await send(wsPath,{ws:true,headers:{Cookie}})).socket;
+  const first=await connect(),second=await connect();
+  const detach=async (socket,index)=>{
+    const closed=once(received[index].socket,'close',{signal:AbortSignal.timeout(4000)});
+    socket.end();
+    await closed;
+  };
+  assert.deepEqual(changes,[true,true]);
+  await detach(first,0);
+  assert.ok(!changes.includes(false));
+  assert.equal(second.destroyed,false);
+  await detach(second,1);
+  for(let i=0;i<100&&!changes.includes(false);i++)await new Promise(r=>setTimeout(r,10));
+  assert.deepEqual(changes,[true,true,false]);
 });
 
 test('the mirror exposes only web assets and the normal controller transport',async t=>{

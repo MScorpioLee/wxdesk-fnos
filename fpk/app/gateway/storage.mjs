@@ -123,7 +123,7 @@ function provision(parents,initial,commit){
   }
 }
 
-export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localPath}){
+export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localPath,conflicts=()=>false,reserved=()=>{}}){
   const file=join(dir,'gateway','storage.json');
   const ticket=join(dir,'internal','mounts.ready');
   const legacyName=join(dir,'internal','profile_folder');
@@ -138,6 +138,7 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
     ensure(value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===3,invalid);
     const paths=keys.map(k=>value[k]);
     ensure(paths.every(safe)&&paths.every((p,i)=>!paths.slice(i+1).some(q=>overlaps(p,q))),invalid);
+    ensure(!paths.some(conflicts),'这些文件夹已由其他微信使用，请为本账号选择独立的三个位置。');
     return paths;
   }
   async function check(uid,paths){
@@ -245,10 +246,12 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
       await check(uid,paths);
       ensure(stillValid()&&enabled,'工作台已锁定，请重新解锁。');
       ensure(!stat(file),'目录已经保存，请刷新。');
+      selection(data); // Recheck cross-account reservations after the async ACL check.
       const destination=provision(data,initial,ids=>{
         const record={version:1,uid,parents:data,ids};
         const locations=verify(record);
         writeAtomic(file,JSON.stringify(record));
+        reserved(paths);
         return locations;
       });
       owner=uid;
@@ -267,7 +270,7 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
     get status(){return {storageRequired:!configured,storageError:unavailableMessage}},
     async folders(){
       if(configured)return {configured:true,folders:[]};
-      try{return {configured:false,folders:(await fnos.folders()).filter(safe)}}
+      try{return {configured:false,folders:(await fnos.folders()).filter(p=>safe(p)&&!conflicts(p))}}
       catch{throw new Problem(missing)}
     },
   };
