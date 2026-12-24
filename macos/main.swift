@@ -45,7 +45,7 @@ import Network
             }
         }
         network.start(queue:DispatchQueue(label:"wxdesk.reconnect"))
-        window=NSWindow(contentRect:NSRect(origin:.zero,size:ConnectView.size),
+        window=ChatWindow(contentRect:NSRect(origin:.zero,size:ConnectView.size),
             styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         window.isReleasedWhenClosed=false;window.delegate=self
         window.title="微信工作台"
@@ -91,6 +91,8 @@ import Network
         }
         let recover=work.addItem(withTitle:"找回微信窗口",action:#selector(restoreChat),keyEquivalent:"R")
         recover.target=self
+        let copyRemote=work.addItem(withTitle:"取回微信剪贴板文字",action:#selector(pullClipboard),keyEquivalent:"C")
+        copyRemote.target=self
         let shot=work.addItem(withTitle:"截取微信画面",action:#selector(captureChat),keyEquivalent:"a")
         shot.keyEquivalentModifierMask=[.control,.command]
         shot.target=self
@@ -339,7 +341,11 @@ import Network
         await config.websiteDataStore.httpCookieStore.setCookie(cookie)
         UserDefaults.standard.set(server.origin,forKey:serverKey)
         login.address.stringValue=server.origin
+        let clip=ChatClipboard()
+        config.userContentController.add(clip,name:"wxdeskClipboard")
+        config.userContentController.addUserScript(WKUserScript(source:ChatClipboard.script,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
         let view=DeskWebView(frame:.zero,configuration:config)
+        view.clipboard=clip
         view.autoresizingMask=[.width,.height]
         view.navigationDelegate=self;view.uiDelegate=self
         view.allowsBackForwardNavigationGestures=false

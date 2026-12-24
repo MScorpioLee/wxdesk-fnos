@@ -102,6 +102,7 @@ struct DeskAttachment {
 }
 
 @MainActor final class DeskWebView:WKWebView {
+    var clipboard:ChatClipboard!
     weak var deskApp:DeskApp?
     var server:Endpoint?{deskApp?.endpoint}
     var isCurrent:Bool{deskApp?.web===self && deskApp?.quitting==false}

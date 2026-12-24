@@ -204,6 +204,38 @@ import WebKit
             })()
             """) else {fail("capture selection")}
         print("OK screenshot crop + ordered image paste without Enter")
+        let clip=desktop.clipboard!
+        defer {clip.board.releaseGlobally()}
+        await wait("clipboard bridge detects the controller"){clip.inChat}
+        guard await js("""
+            (() => {
+                window.testFrame=document.querySelector('#screen iframe').contentWindow;
+                testFrame.sent=[];testFrame.testPreview("unwanted");
+                return true;
+            })()
+            """) else {fail("clipboard fixture")}
+        try? await Task.sleep(nanoseconds:180_000_000)
+        guard clip.board.string(forType:.string)==nil else {fail("unarmed copy")}
+        clip.copyFromChat(desktop)
+        await wait("copy requests current selection once"){await js("testFrame.sent.join(' ')==='kd,65507 kd,99 ku,99 ku,65507 REQUEST_CLIPBOARD'")}
+        _=await js("testFrame.testPreview('复制测试\\n🍵');true")
+        await wait("UTF-8 chat text arrives on the isolated native pasteboard"){clip.board.string(forType:.string)=="复制测试\n🍵"}
+        clip.copyFromChat(desktop,readOnly:true)
+        _=await js("testFrame.testPreview('ignore',{secret:true});testFrame.testPreview('also ignore');true")
+        try? await Task.sleep(nanoseconds:170_000_000)
+        guard clip.board.string(forType:.string)=="复制测试\n🍵" else {fail("secret or repeated write")}
+        clip.copyFromChat(desktop,readOnly:true)
+        _=await js("testFrame.testPreview('partial',{truncated:true});true")
+        try? await Task.sleep(nanoseconds:170_000_000)
+        guard clip.board.string(forType:.string)=="复制测试\n🍵" else {fail("truncated write")}
+        clip.copyFromChat(desktop,readOnly:true)
+        _=await js("testFrame.testPreview('再复制');true")
+        await wait("manual clipboard pull"){clip.board.string(forType:.string)=="再复制"}
+        _=await js("testFrame.sent=[];true")
+        guard clip.pasteIntoChat(desktop) else {fail("paste into chat")}
+        await wait("explicit text paste without Enter"){
+            await js("testFrame.sent[0]?.startsWith('cw,') && testFrame.sent.slice(1).join(' ')==='kd,65507 kd,118 ku,118 ku,65507'")
+        }
         app.click("lock")
         await wait("server lock"){await js("Boolean(document.querySelector('#gate:not([hidden]) #code-field:not([hidden])'))")}
         app.disconnect()

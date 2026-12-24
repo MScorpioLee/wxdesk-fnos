@@ -204,6 +204,9 @@ async function boot() {
       <script>
         window.enable_resize = true;
         window.received = [];
+        window.testPreview = (text, fields={}) => window.postMessage({
+          type:'clipboardContentUpdate',text,secret:false,truncated:false,totalLength:text.length,...fields
+        }, location.origin);
         window.addEventListener('message', event => {
           if (event.origin === location.origin && ['settings','setUseCssScaling'].includes(event.data?.type))
             window.received.push(event.data);
