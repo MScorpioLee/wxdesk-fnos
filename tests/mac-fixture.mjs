@@ -126,7 +126,18 @@ function localAdapter() {
       }
       // The real production status refuses HTTP. Reflect the test-only HTTP
       // transport to the local page without changing gateway authorization.
-      if (path === base + 'api/status' && upstream.statusCode === 200) {
+      if (path === base && upstream.statusCode === 200) {
+        // Model a 0.2.9 gateway for the paired client. The password client
+        // below gets the current, unmodified page including its own controller.
+        let text = '';
+        upstream.setEncoding('utf8');
+        upstream.on('data', part => { text += part; });
+        upstream.on('end', () => {
+          const body = text.replace(/<script\b[^>]*src=["'][^"']*display\.js[^"']*["'][^>]*><\/script>/gi, '');
+          h['content-length'] = Buffer.byteLength(body);
+          res.writeHead(200, h).end(body);
+        });
+      } else if (path === base + 'api/status' && upstream.statusCode === 200) {
         let text = '';
         upstream.setEncoding('utf8');
         upstream.on('data', part => { text += part; });
@@ -189,7 +200,15 @@ async function boot() {
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end('<!doctype html><meta charset="utf-8"><main id="mock-screen">本机模拟画面</main>');
+    res.end(`<!doctype html><meta charset="utf-8"><main id="mock-screen">本机模拟画面</main>
+      <script>
+        window.enable_resize = true;
+        window.received = [];
+        window.addEventListener('message', event => {
+          if (event.origin === location.origin && ['settings','setUseCssScaling'].includes(event.data?.type))
+            window.received.push(event.data);
+        });
+      </script>`);
   }), upstreamSocket);
 
   const adapter = localAdapter();

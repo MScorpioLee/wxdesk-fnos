@@ -22,6 +22,17 @@ struct Endpoint {
         }
     }
 
+    /// An explicit address wins. Never substitute a previous destination
+    /// when the new argument is malformed, missing its value, or repeated.
+    static func initial(arguments: [String], remembered: String?) throws -> Endpoint? {
+        let options = arguments.indices.dropFirst().filter { arguments[$0] == "-server" }
+        if let index = options.first {
+            guard options.count == 1, index + 1 < arguments.count else { throw Invalid.address }
+            return try Endpoint(arguments[index + 1])
+        }
+        return remembered.flatMap { try? Endpoint($0) }
+    }
+
     init(_ raw: String) throws {
         let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty,

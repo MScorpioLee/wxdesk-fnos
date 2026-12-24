@@ -80,7 +80,7 @@ def repair(root, uid, gid):
                         for child in ('uid','gid','password','forward_port','profile_folder','exchange_folder'):
                             file(folder, child)
                     elif name == 'gateway':
-                        for child in ('owner.json','storage.json','last-start.log','environment-installed'):
+                        for child in ('owner.json','devices.json','storage.json','last-start.log','environment-installed'):
                             file(folder, child)
                     elif name == 'mounts':
                         for child in ('empty-profile','empty-exchange'):

@@ -74,6 +74,9 @@ private final class ConnectButton: NSButton {
     let code = NSSecureTextField()
     let method = NSSegmentedControl(labels:["配对码","工作台密码"],trackingMode:.selectOne,target:nil,action:nil)
     var usesPassword: Bool { method.selectedSegment == 1 }
+    private var grantID:String?
+    var usesDevice:Bool {grantID != nil && !usesPassword && code.stringValue.isEmpty}
+    var edited:(()->Void)?
     private let note = NSTextField(wrappingLabelWithString:"")
     private let button = ConnectButton()
     static let size=NSSize(width:790,height:510)
@@ -127,6 +130,7 @@ private final class ConnectButton: NSButton {
         method.target=self;method.action=#selector(changeMethod)
         addSubview(method)
         address.delegate=self
+        code.delegate=self
         address.nextKeyView=code
         address.target=self;address.action=#selector(nextField)
         code.target=self;code.action=#selector(go)
@@ -138,22 +142,28 @@ private final class ConnectButton: NSButton {
         button.frame=NSRect(x:x,y:385,width:w,height:44)
         button.target=self;button.action=#selector(go);button.keyEquivalent="\r"
         addSubview(button)
-        label("配对码两分钟内有效，外网连接必须使用 HTTPS。",x:x,y:449,width:w,height:29,size:12.5,color:0x607572,center:true)
+        label("HTTPS 长期码会保存本机授权，并替换同一地址的旧授权。请在飞牛撤销旧授权。普通配对码不会保存授权。",x:x,y:444,width:w,height:54,size:12.5,color:0x607572,center:true)
         reset()
     }
     required init?(coder:NSCoder){fatalError()}
     // Credentials never carry across a change of address or login method.
     func controlTextDidChange(_ notification:Notification){
+        edited?()
         if notification.object as? NSTextField === address {reset()}
+        else if notification.object as? NSTextField === code {message(nil)}
     }
     func reset(_ error:String?=nil){
         method.selectedSegment=0
+        grantID=nil
+        if let server=try? Endpoint(address.stringValue), !server.isLANHTTP,
+           let grant=try? DeviceStore.local.load(server) {grantID=grant.id}
         updateField()
         message(error)
     }
     private func updateField(){
         code.stringValue=""
-        code.placeholderString=usesPassword ? "输入工作台密码，仅本次使用" : "16 位一次性配对码，区分大小写"
+        code.placeholderString=usesPassword ? "输入工作台密码，仅本次使用" :
+            grantID != nil ? "留空使用本机授权，或输入新的配对码" : "16 位一次性配对码，区分大小写"
         code.setAccessibilityLabel(usesPassword ? "工作台密码" : "一次性配对码")
     }
     @objc private func changeMethod(){
@@ -164,11 +174,19 @@ private final class ConnectButton: NSButton {
     @objc private func nextField(){window?.makeFirstResponder(code)}
     @objc private func go(){if button.isEnabled {action()}}
     func message(_ text:String?,pending:Bool=false){
-        note.stringValue=text ?? (usesPassword
-            ? "HTTP 不加密密码。请核对 NAS 地址，仅在可信局域网或已连接的 OpenVPN 隧道内使用。"
-            : "内网 HTTP 未加密，请仅在可信网络使用。")
+        let hint:String
+        if usesDevice, let grantID {
+            hint="此 Mac 的授权尾号为 \(grantID.suffix(6))。可在飞牛「连接设备」中撤销。"
+        } else if usesPassword {
+            hint="HTTP 不加密密码。请核对 NAS 地址，仅在可信局域网或已连接的 OpenVPN 隧道内使用。"
+        } else if (try? Endpoint(address.stringValue))?.isLANHTTP == true {
+            hint="内网 HTTP 未加密，请仅在可信网络使用。配对码两分钟内有效。"
+        } else {
+            hint="配对码两分钟内有效。外网连接请使用 HTTPS。"
+        }
+        note.stringValue=text ?? hint
         note.textColor = text != nil && !pending ? .ink(0xb33822) : .ink(0x607572)
-        button.title=pending ? "正在连接…" : "连接工作台"
+        button.title=pending ? "正在连接…" : usesDevice ? "使用本机授权连接" : "连接工作台"
         button.isEnabled = !pending
         button.needsDisplay=true
         address.isEditable = !pending;code.isEditable = !pending

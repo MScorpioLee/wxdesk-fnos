@@ -236,15 +236,21 @@ header .brand svg { width:25px; height:25px }
 #session-number { color:var(--accent); font-variant-numeric:tabular-nums }
 .tools { display:flex; gap:4px; align-items:center; margin-left:auto }
 .tools button { min-width:34px; min-height:34px; padding:5px 8px; font-size:13px }
+#display-mode {
+  flex:none; height:32px; padding:0 4px; font:inherit; font-size:13px;
+  border:1px solid var(--line); border-radius:7px; background:white; color:var(--accent);
+  cursor:pointer;
+}
+#display-mode:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
 #lock,#storage-lock { color:var(--accent); background:#e3f5ef; margin-left:6px; padding-inline:10px }
 #lock:hover,#storage-lock:hover { background:#d3efe6 }
 #lock-all { color:#994131 }
 #lock-all:hover { background:#fff3ef }
-#lock-all-dialog { width:min(360px,100% - 24px) }
-#lock-all-dialog > div { display:flex; justify-content:flex-end; gap:8px; margin-top:19px }
-#lock-all-dialog button { min-width:76px; padding-inline:14px }
-#confirm-lock-all { background:#aa4231; color:white }
-#confirm-lock-all:hover { background:#923627 }
+#lock-all-dialog,#revoke-dialog { width:min(360px,100% - 24px) }
+#lock-all-dialog > div,#revoke-dialog > div { display:flex; justify-content:flex-end; gap:8px; margin-top:19px }
+#lock-all-dialog button,#revoke-dialog button { min-width:76px; padding-inline:14px }
+#confirm-lock-all,#confirm-revoke { background:#aa4231; color:white }
+#confirm-lock-all:hover,#confirm-revoke:hover { background:#923627 }
 #screen { position:relative; flex:1; min-height:0; display:grid; place-items:center }
 #screen iframe { position:absolute; inset:0; border:0; width:100%; height:100%; background:white }
 #screen-rest { padding:24px; text-align:center; max-width:410px; max-height:100%; overflow:auto }
@@ -252,7 +258,7 @@ header .brand svg { width:25px; height:25px }
 #screen-rest p { font-size:14px; color:var(--muted); margin:5px 0 }
 #screen-rest #rest-memory { margin-top:14px; color:var(--accent); font-variant-numeric:tabular-nums }
 #resume-screen { width:auto; padding-inline:32px }
-@media (max-width:1020px) { #pause-screen span { display:none } }
+@media (max-width:1096px) { #pause-screen span { display:none } }
 #waiting { display:flex; align-items:center; gap:10px; color:var(--muted); padding:16px }
 #waiting .spinner { flex:none }
 #environment {
@@ -388,16 +394,16 @@ dialog button { min-height:36px; padding:4px 9px }
 #profiles-error { color:#ab362b }
 #profiles-status:empty,#profiles-error:empty { display:none }
 .profiles-note { border-radius:9px; background:#f3f7f6; padding:10px 12px }
-@media (max-width:815px) {
+@media (max-width:895px) {
   #workspace .profile-admin #files span,#workspace .profile-admin #pair span,
   #workspace .profile-admin #session-count > span { display:none }
 }
-@media (min-width:516px) and (max-width:630px) {
+@media (min-width:601px) and (max-width:715px) {
   #workspace .profile-admin #profiles span { display:none }
   #workspace .profile-admin #lock svg { display:none }
   #workspace .profile-admin #profile-context { gap:3px }
 }
-@media (max-width:515px) {
+@media (max-width:600px) {
   #profile-context { flex:1 1 0 }
   #workspace .profile-admin { flex-wrap:wrap; gap:2px }
   #workspace .profile-admin .tools { flex:1 1 100%; justify-content:space-between }
@@ -441,7 +447,7 @@ dialog button { min-height:36px; padding:4px 9px }
 }
 #pair-upstream { font-family:ui-monospace,monospace; font-size:12px }
 #pair-block { margin:12px 0; padding:12px 16px; background:#eaf6f2; color:#33695f; border-radius:12px }
-#pair-block > div { display:flex; justify-content:space-between; gap:4px; font-size:13px }
+#pair-block > div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; font-size:13px }
 #pair-time { font-variant-numeric:tabular-nums }
 #pair-code {
   display:block;
@@ -457,6 +463,19 @@ dialog button { min-height:36px; padding:4px 9px }
 #pair-message:empty { display:none }
 #pair-message:not(.failed) { color:var(--accent) }
 #new-code { margin-top:14px }
+#refresh-devices { margin-left:auto; color:var(--muted) }
+#trusted-devices p { margin-top:4px }
+#pair-trusted { margin:10px 0 4px; border:1px solid #b7d8cf; color:var(--accent) }
+#pair-dialog #trust-https { color:#89530f }
+#device-message:empty,#device-list:empty { display:none }
+#device-list { list-style:none; padding:0; margin:8px 0 0; max-height:200px; overflow:auto }
+#device-list li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:center; padding:8px 0 }
+#device-list li + li { border-top:1px solid var(--line) }
+#device-list bdi,#device-list small { display:block; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+#device-list bdi { font-weight:550 }
+#device-list button { color:#a63830; border:1px solid #edd4cb; margin:4px }
+#device-list button:hover { background:#fff4f1 }
+#revoke-device { color:var(--ink); font-weight:550 }
 #pick-row,#transfer { margin:14px 0 8px }
 #choose-file { margin:0; width:auto; padding:9px 15px; min-height:40px; font-size:14px }
 #transfer-name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
@@ -520,6 +539,10 @@ dialog .failed { color:#b32c2c }
   .tools button { min-width:32px; padding-inline:4px }
   #lock,#storage-lock,#lock-all { font-size:12px; padding-inline:5px; margin-left:0 }
   #session-count { padding-inline:4px }
+}
+@media (max-width:355px) {
+  #workspace-tools { flex-wrap:wrap }
+  #display-mode { font-size:12px; padding-inline:0 }
 }
 @media (max-height:430px) and (min-width:741px) {
   .intro { padding-block:64px }

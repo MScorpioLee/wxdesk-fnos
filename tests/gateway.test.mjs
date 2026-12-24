@@ -135,6 +135,22 @@ async function fixture(t, environment) {
   return { send, post, setup, restart, checkUpstream, received, password, stateDir };
 }
 
+test('display controls use a same-origin script without widening the stream proxy', async t => {
+  const {send, received} = await fixture(t);
+  const shell=await send('');
+  accepted(shell);
+  assert.match(shell.body, /src="\/app\/wxdesk\/display\.js" defer/);
+  assert.match(shell.body, /<select id="display-mode".* hidden>/);
+  assert.match(shell.headers['content-security-policy'],/script-src 'self';/);
+  const script=await send('display.js');
+  accepted(script);
+  assert.match(script.headers['content-type'], /^text\/javascript/);
+  assert.match(script.body,/wxdeskDisplay/);
+  denied(await send('display.js',{headers:{'X-Trim-Userid':undefined}}));
+  denied(await send('stream/display.js'));
+  assert.equal(received.length,0);
+});
+
 test('status and initial setup require a numeric fnOS administrator identity', async t => {
   const { send, post, password, received } = await fixture(t);
   for (const headers of [

@@ -1,0 +1,42 @@
+#drop-toast,#drop-veil,#shot-hint {
+  position:fixed; z-index:25; left:50%; transform:translateX(-50%);
+  background:#113f37; color:#fff; font-size:14px; font-weight:550; pointer-events:none;
+  border-radius:10px; padding:10px 18px; text-align:center; max-width:90vw;
+  box-shadow:0 3px 16px #00282028;
+}
+#drop-toast { bottom:30px }
+#drop-toast.error { background:#a43627 }
+#drop-veil {
+  top:12%; font-size:16px; padding:16px 24px; background:#00694fed;
+  outline:2px dashed #fff9; outline-offset:-6px
+}
+#file-list li { gap:6px }
+#file-list li>div { flex:1 1 auto; min-width:0 }
+#file-list li>button,#file-list .drag-out,#file-list a {
+  padding:7px 9px; border-radius:7px; font-size:13px; white-space:nowrap; flex:none
+}
+#file-list .drag-out { cursor:grab; background:#eff6f4; color:#195c50; font-weight:600; user-select:none }
+#file-list .drag-out::before { content:"⠿"; padding-right:3px; color:var(--accent) }
+#shot[open] {
+  inset:0; margin:0; width:100vw; height:100vh; max-width:none; max-height:none;
+  padding:0; background:#172523; border:none; border-radius:0; overflow:hidden;
+  display:flex; justify-content:center; align-items:center; touch-action:none; cursor:crosshair
+}
+#shot canvas { max-width:100%; max-height:100%; object-fit:contain; touch-action:none }
+#shot-selection { pointer-events:none; position:fixed; outline:2px solid #0dd999; box-shadow:0 0 0 12000px #00150a66 }
+#shot-hint { top:12px; font-size:13px; background:#183b34e5 }
+#shot-selection:not([hidden])+#shot-hint { display:none }
+@media(max-width:540px){ #capture-chat { display:none } }
+/* The tool strip floats above the stream. Revealing it never changes the
+   shared desktop geometry, even while another client is typing. */
+#tool-tab { position:fixed; z-index:13; top:0; left:50%; transform:translateX(-50%); min-height:0;
+  height:15px; width:54px; padding:0; border-radius:0 0 9px 9px; background:#203c39ab; color:#fff }
+#tool-tab:hover,#tool-tab:focus-visible { height:23px; background:#00785f }
+#workspace.chat-only #desk-tools {
+  position:fixed; z-index:12; inset:0 0 auto; padding-top:20px;
+  flex-wrap:wrap; box-shadow:0 6px 22px #0e2e251a; visibility:hidden;
+}
+#workspace.chat-only.tools-open #desk-tools { visibility:visible }
+#workspace.chat-only.tools-open #tool-tab svg { transform:rotate(180deg) }
+#workspace.chat-only .tools { flex-wrap:wrap }
+@media(max-width:970px) { #pause-screen span,#pair span,#files span { display:none } }

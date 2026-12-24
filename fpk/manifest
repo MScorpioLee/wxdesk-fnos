@@ -1,5 +1,5 @@
 appname               = wxdesk
-version               = 0.2.9
+version               = 0.2.10
 display_name          = 微信工作台
 desc                  = 在 NAS 上运行多个独立微信，可多端同时操作。首次打开后选择目录并安装微信环境，支持下载线路切换、暂停画面和查看内存占用。
 platform              = all

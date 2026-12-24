@@ -6,10 +6,13 @@
   <meta name="referrer" content="same-origin">
   <title>微信工作台</title>
   <link rel="stylesheet" href="/app/wxdesk/style.css">
+  <link rel="stylesheet" href="/app/wxdesk/drag.css">
   <script src="/app/wxdesk/storage.js" defer></script>
   <script src="/app/wxdesk/environment.js" defer></script>
   <script src="/app/wxdesk/profiles.js" defer></script>
+  <script src="/app/wxdesk/display.js" defer></script>
   <script src="/app/wxdesk/ui.js" defer></script>
+  <script src="/app/wxdesk/drag.js" defer></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="symbols">
@@ -173,7 +176,8 @@
   </main>
 
   <main id="workspace" hidden>
-    <header>
+    <button id="tool-tab" aria-controls="desk-tools" aria-expanded="false" aria-label="显示工作台工具栏" title="显示工作台工具栏" hidden><svg viewBox="0 0 22 8" width="22" height="8" aria-hidden="true"><path d="M4 2l7 4 7-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <header id="desk-tools">
       <div class="brand"><svg aria-hidden="true"><use href="#logo"/></svg>微信工作台</div>
       <div id="profile-context" hidden>
         <button id="profiles" type="button" aria-label="我的微信" title="我的微信" aria-haspopup="dialog" aria-controls="profiles-dialog" hidden>
@@ -188,6 +192,11 @@
         <button id="pair" title="连接设备" aria-label="连接设备" aria-haspopup="dialog" aria-controls="pair-dialog" hidden><svg class="icon" aria-hidden="true"><use href="#devices"/></svg><span>连接设备</span></button>
         <button id="files" title="收发文件" aria-label="收发文件" aria-haspopup="dialog" aria-controls="help"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg><span>收发文件</span></button>
         <button id="pause-screen" title="暂停本端画面，微信继续运行" aria-label="暂停本端画面" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 7v10m6-10v10" stroke-width="3"/><circle cx="12" cy="12" r="10"/></svg><span>暂停画面</span></button>
+        <select id="display-mode" aria-label="画质，自动适配窗口" title="画面自动适配窗口，网络慢时可选流畅" hidden>
+          <option value="sharp">高清</option>
+          <option value="smooth">流畅</option>
+        </select>
+        <button id="restore-window" title="找回微信窗口 · 切到下一个微信窗口" aria-label="找回微信窗口" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 8V4h12v12h-4M4 8h12v12H4zM7 12h6"/></svg></button>
         <button id="reconnect" title="重新连接" aria-label="重新连接"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg></button>
         <button id="fullscreen" title="全屏" aria-label="全屏" hidden><svg class="icon" aria-hidden="true"><use href="#expand"/></svg></button>
         <button id="lock" title="仅锁定本端，其他会话可继续使用"><svg class="icon" aria-hidden="true"><use href="#padlock"/></svg>锁定本端</button>
@@ -256,15 +265,26 @@
         <h2 id="pair-title">连接设备</h2>
         <button id="close-pair" title="关闭" aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
       </div>
-      <p id="pair-scope" hidden>此配对码只能连接「<strong><bdi id="pair-profile"></bdi></strong>」。如需连接其他账号，请先在「我的微信」中切换。</p>
+      <p id="pair-scope" hidden>正在管理「<strong><bdi id="pair-profile"></bdi></strong>」的设备。如需连接其他账号，请先在「我的微信」中切换。</p>
       <div id="pair-block" hidden>
-        <div>一次性配对码<span id="pair-time"></span></div>
+        <div><span id="pair-kind">一次性配对码</span><span id="pair-time"></span></div>
         <code id="pair-code" dir="ltr"></code>
       </div>
       <p id="pair-message" role="status"></p>
       <button class="primary" id="new-code" hidden>重新生成配对码</button>
-      <p id="pair-guide" hidden>在新设备上打开下方地址，输入配对码。配对码 2 分钟内有效，<span id="pair-once">使用后立即失效。</span>请勿分享给他人。</p>
+      <p id="pair-guide" hidden><span id="pair-instructions">在新设备上打开下方地址，输入配对码。</span>2 分钟内有效，<span id="pair-once">使用后立即失效。</span>生成新码会替换当前码，请勿分享给他人。</p>
       <p><strong>新设备和本端可同时操作微信。</strong>各端共用鼠标指针、输入焦点和键盘，请避免同时输入。</p>
+      <section id="trusted-devices" class="pair-route" aria-labelledby="device-title" hidden>
+        <div class="file-line">
+          <h3 id="device-title">已信任的 Mac</h3>
+          <button id="refresh-devices" type="button" aria-label="刷新 Mac 列表" title="刷新 Mac 列表"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg></button>
+        </div>
+        <p>受信任的 Mac 可通过 HTTPS 自动连接此微信，直到你主动撤销授权。「全部锁定」只会暂停自动连接。</p>
+        <p id="trust-https" hidden>请先通过 HTTPS 登录飞牛，再生成 Mac 长期授权码。</p>
+        <button id="pair-trusted" type="button" hidden>生成 Mac 长期授权码</button>
+        <p id="device-message" role="status"></p>
+        <ul id="device-list" aria-labelledby="device-title"></ul>
+      </section>
       <section id="pair-lan" class="pair-route" hidden>
         <div class="file-line">
           <h3>局域网</h3>
@@ -278,6 +298,15 @@
         <code id="pair-https-url" dir="ltr">https://你的域名/app/wxdesk/</code>
         <p>请使用自有域名和有效证书，在飞牛上将此路径反向代理到 <bdi id="pair-upstream"></bdi>，并启用 WebSocket。外网访问仅限同机反向代理，<strong>切勿将此端口直接映射到公网。</strong></p>
       </section>
+    </dialog>
+    <dialog id="revoke-dialog" aria-labelledby="revoke-title" aria-describedby="revoke-device revoke-note">
+      <h2 id="revoke-title">撤销这台 Mac 的授权？</h2>
+      <p id="revoke-device"></p>
+      <p id="revoke-note">这台 Mac 通过该授权建立的连接将断开。以后要自动连接此微信，需重新授权。</p>
+      <div>
+        <button id="cancel-revoke" type="button" autofocus>取消</button>
+        <button id="confirm-revoke" type="button">确认撤销</button>
+      </div>
     </dialog>
     <dialog id="help" aria-labelledby="help-title">
       <div class="file-line">
@@ -334,7 +363,7 @@
   </dialog>
   <dialog id="lock-all-dialog" aria-labelledby="lock-all-title" aria-describedby="lock-all-note">
     <h2 id="lock-all-title">锁定全部会话？</h2>
-    <p id="lock-all-note">本端和其他所有已解锁的会话都将断开，配对码也会失效。微信仍在 NAS 上运行。</p>
+    <p id="lock-all-note">所有会话都将断开，配对码会失效，微信仍在 NAS 上运行。已信任的 Mac 会暂停自动连接，长期授权仍保留。如需撤销，请在「连接设备」中操作。</p>
     <div>
       <button id="cancel-lock-all" autofocus>取消</button>
       <button id="confirm-lock-all">全部锁定</button>

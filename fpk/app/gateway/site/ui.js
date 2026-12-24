@@ -17,6 +17,10 @@ const pairDialog = byId('pair-dialog');
 const pairInput = byId('pair-input');
 const pairInterfaces = byId('pair-interfaces');
 const pairURL = byId('pair-url');
+const trustButton = byId('pair-trusted');
+const deviceList = byId('device-list');
+const refreshDevices = byId('refresh-devices');
+const revokeDialog = byId('revoke-dialog');
 const sessionCount = byId('session-count');
 const lockAll = byId('lock-all');
 const lockDialog = byId('lock-all-dialog');
@@ -34,6 +38,11 @@ let stream;
 let paused = false;
 let backgroundTimer;
 const pauseScreen = byId('pause-screen');
+const displayMode = byId('display-mode');
+displayMode.addEventListener('change', () => window.wxdeskDisplay?.setMode(displayMode.value));
+window.addEventListener('wxdesk-display-mode', () => {
+  displayMode.value = window.wxdeskDisplay.getMode();
+});
 const screenRest = byId('screen-rest');
 const restMemory = byId('rest-memory');
 let controllerTab;
@@ -41,6 +50,9 @@ let forwardClient = false;
 let forwardMode = 'off';
 let forwardPort = 0;
 let pairRequest;
+let trustedPair = false;
+let deviceRequest;
+let revokeTarget;
 let pairDeadline = 0;
 let watchUntil = 0;
 let pairTimer;
@@ -86,8 +98,9 @@ function resetForm() {
 }
 
 function removeStream(environment) {
+  window.wxdeskDrop?.reset();
   clearTimeout(backgroundTimer);
-  pauseScreen.hidden = screenRest.hidden = true;
+  displayMode.hidden = pauseScreen.hidden = screenRest.hidden = true;
   restMemory.textContent = '';
   stream?.remove();
   stream = undefined;
@@ -228,6 +241,10 @@ function showWorkspace(ready, environment, profile) {
   stream.referrerPolicy = 'same-origin';
   stream.src = base + 'stream/';
   byId('screen').append(stream);
+  if (window.wxdeskDisplay) {
+    displayMode.value = window.wxdeskDisplay.getMode();
+    displayMode.hidden = false;
+  }
   pauseScreen.hidden = false;
   byId('waiting').hidden = true;
 }
@@ -410,6 +427,95 @@ function message(id, text, failed = false) {
   output.classList.toggle('failed', failed);
 }
 
+function managingDevices() {
+  return mode === 'open' && !forwardClient && forwardMode !== 'off' && pairDialog.open;
+}
+
+function cancelRevoke() {
+  revokeTarget = undefined;
+  byId('revoke-device').textContent = '';
+  if (revokeDialog.open) revokeDialog.close();
+}
+
+function deviceRow({id, origin, createdAt, paused}) {
+  const address = new URL(origin);
+  if (address.protocol !== 'https:' || address.origin !== origin || typeof id !== 'string' ||
+      !id || !Number.isSafeInteger(createdAt)) throw new Error();
+  const label = 'Mac · ID 尾号 ' + id.slice(-6);
+  const row = document.createElement('li');
+  const details = document.createElement('div');
+  const host = document.createElement('bdi');
+  host.textContent = address.host;
+  const identity = document.createElement('small');
+  identity.textContent = label + (paused ? ' · 自动连接已暂停' : '');
+  const added = document.createElement('small');
+  added.textContent = '添加于 ' + modified.format(createdAt);
+  details.append(host, identity, added);
+  const revoke = document.createElement('button');
+  revoke.type = 'button';
+  revoke.textContent = '撤销';
+  revoke.setAttribute('aria-label', '撤销 ' + label + ' 的授权');
+  revoke.addEventListener('click', () => {
+    if (!managingDevices() || deviceRequest || revokeDialog.open) return;
+    revokeTarget = id;
+    byId('revoke-device').textContent = address.host + ' · ' + label;
+    revokeDialog.showModal();
+  });
+  row.append(details, revoke);
+  return row;
+}
+
+async function loadDevices(revokeId) {
+  if (!managingDevices() || revokeDialog.open) return;
+  // A completed Mac pairing can supersede the initial list request.
+  // Never interrupt a revocation to refresh that list.
+  if (deviceRequest?.revoking) return;
+  deviceRequest?.controller.abort();
+  const controller = new AbortController();
+  deviceRequest = {controller, revoking: Boolean(revokeId)};
+  const current = () => deviceRequest?.controller === controller && managingDevices();
+  refreshDevices.disabled = true;
+  deviceList.replaceChildren();
+  message('device-message', revokeId ? '正在撤销授权…' : '正在读取设备…');
+  let revoked = false;
+  try {
+    if (revokeId) {
+      await api('devices/revoke', {id: revokeId}, controller);
+      if (!current()) return;
+      revoked = true;
+    }
+    const result = await api('devices', undefined, controller);
+    if (!current()) return;
+    deviceList.replaceChildren(...result.devices.map(deviceRow));
+    message('device-message', (revoked ? '已撤销授权。' : '') +
+      (result.devices.length ? '' : '此微信尚未信任任何 Mac。'));
+  } catch (error) {
+    if (!current()) return;
+    const issue = revokeId && !revoked ? '未能确认撤销结果。' :
+      (revoked ? '已撤销授权。' : '') + '设备列表暂不可用。';
+    message('device-message', issue + '请刷新列表重试。', true);
+    if (error.status === 401 || error.status === 403) refresh();
+  } finally {
+    if (deviceRequest?.controller === controller) {
+      deviceRequest = undefined;
+      refreshDevices.disabled = false;
+    }
+  }
+}
+
+refreshDevices.addEventListener('click', () => loadDevices());
+byId('cancel-revoke').addEventListener('click', cancelRevoke);
+revokeDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  cancelRevoke();
+});
+byId('confirm-revoke').addEventListener('click', () => {
+  if (!revokeDialog.open || !revokeTarget || !managingDevices()) return;
+  const id = revokeTarget;
+  cancelRevoke();
+  loadDevices(id);
+});
+
 function clearPairCode() {
   clearInterval(pairTimer);
   pairDeadline = 0;
@@ -426,12 +532,16 @@ function clearPairCode() {
 function showPairRoutes(result) {
   const auto = forwardMode === 'auto';
   byId('pair-guide').hidden = false;
-  byId('pair-once').textContent = auto ? '任一方式使用后立即失效。' : '使用后立即失效。';
+  byId('pair-kind').textContent = trustedPair ? 'Mac 长期授权码' : '一次性配对码';
+  byId('pair-instructions').textContent = trustedPair
+    ? '仅在你信任的 Mac 客户端通过 HTTPS 输入授权码。'
+    : '在新设备上打开下方地址，输入配对码。';
+  byId('pair-once').textContent = auto && !trustedPair ? '任一方式使用后立即失效。' : '使用后立即失效。';
   if (auto || forwardMode === 'proxy') {
     byId('pair-proxy').hidden = false;
     byId('pair-upstream').textContent = 'http://127.0.0.1:' + forwardPort + base;
   }
-  if (!auto && forwardMode !== 'lan') return;
+  if (trustedPair || (!auto && forwardMode !== 'lan')) return;
   byId('pair-lan').hidden = false;
   const list = Array.isArray(result.addresses) ? result.addresses : [result.address];
   const addresses = [...new Set(list.filter(value => typeof value === 'string' && value.trim()))];
@@ -457,6 +567,13 @@ function showPairRoutes(result) {
 }
 
 function closePair() {
+  cancelRevoke();
+  deviceRequest?.controller.abort();
+  deviceRequest = undefined;
+  deviceList.replaceChildren();
+  message('device-message', '');
+  byId('trusted-devices').hidden = true;
+  trustedPair = false;
   pairRequest?.abort();
   pairRequest = undefined;
   clearPairCode();
@@ -470,9 +587,11 @@ function updatePairState(state) {
   if (!pairDialog.open || !pairDeadline) return;
   clearPairCode();
   const used = state === 'used';
-  message('pair-message', used ? '新设备已连接，本端可继续使用。'
+  message('pair-message', used ? (trustedPair ? '已信任这台 Mac。' : '新设备已连接，本端可继续使用。')
     : state === 'expired' ? '配对码已过期。' : '配对码已失效。');
-  byId('new-code').textContent = used ? '继续连接新设备' : '重新生成配对码';
+  if (trustedPair && used) loadDevices();
+  trustButton.hidden = plain || forwardMode === 'lan';
+  byId('new-code').textContent = '生成一次性配对码';
   byId('new-code').hidden = false;
 }
 
@@ -486,23 +605,39 @@ function updatePairTime() {
   byId('pair-time').textContent = '剩余 ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
 }
 
-async function startPair() {
+async function startPair(trusted = false) {
   if (mode !== 'open' || forwardClient || forwardMode === 'off' || pairRequest) return;
+  if (trusted && (!managingDevices() || plain || forwardMode === 'lan')) return;
+  trustedPair = trusted;
   clearPairCode();
-  byId('new-code').textContent = '重新生成配对码';
+  byId('new-code').textContent = '生成一次性配对码';
   byId('new-code').hidden = true;
-  message('pair-message', '正在生成配对码…');
-  if (!pairDialog.open) pairDialog.showModal();
+  message('pair-message', trusted ? '正在生成 Mac 长期授权码…' : '正在生成配对码…');
+  trustButton.hidden = plain || forwardMode === 'lan';
+  trustButton.disabled = true;
+  byId('trust-https').hidden = !plain;
+  byId('trusted-devices').hidden = false;
+  if (!pairDialog.open) {
+    pairDialog.showModal();
+    pairDialog.scrollTop = 0;
+    loadDevices();
+  }
   const controller = new AbortController();
   pairRequest = controller;
   try {
-    const result = await api('pair', {}, controller);
+    const result = await api('pair', trusted ? {trusted: true} : {}, controller);
     if (pairRequest !== controller || !pairDialog.open) return;
     if (typeof result.code !== 'string' || !codePattern.test(result.code) || !Number.isFinite(result.expiresAt)) {
       throw new Error('未能取得配对码，请重新生成。');
     }
     message('pair-message', '');
     showPairRoutes(result);
+    if (trusted) {
+      trustButton.hidden = true;
+      byId('new-code').textContent = '改用一次性配对码';
+      byId('new-code').hidden = false;
+      pairDialog.scrollTop = 0;
+    }
     pairDeadline = Math.min(Date.now() + 120000, result.expiresAt);
     watchUntil = pairDeadline;
     byId('pair-code').textContent = result.code;
@@ -518,15 +653,19 @@ async function startPair() {
     byId('new-code').hidden = false;
     if (error.status === 401 || error.status === 403) refresh();
   } finally {
-    if (pairRequest === controller) pairRequest = undefined;
+    if (pairRequest === controller) {
+      pairRequest = undefined;
+      trustButton.disabled = false;
+    }
   }
 }
 
-pairButton.addEventListener('click', startPair);
+pairButton.addEventListener('click', () => startPair());
+trustButton.addEventListener('click', () => startPair(true));
 pairInterfaces.addEventListener('change', () => {
   if (pairDeadline && pairDialog.open && pairInterfaces.value) pairURL.textContent = pairInterfaces.value;
 });
-byId('new-code').addEventListener('click', startPair);
+byId('new-code').addEventListener('click', () => startPair());
 byId('close-pair').addEventListener('click', closePair);
 pairDialog.addEventListener('cancel', event => {
   event.preventDefault();
@@ -563,6 +702,7 @@ function renderFiles(append = false) {
     link.setAttribute('aria-label', '下载 ' + file.name);
     details.append(name, meta);
     row.append(details, link);
+    window.wxdeskDrop?.addRow(row,file,link);
     rows.append(row);
   }
   if (append) {
@@ -684,6 +824,7 @@ function sendFile(file) {
   request.setRequestHeader('X-Wxdesk', '1');
   request.setRequestHeader('Content-Type', 'application/octet-stream');
   request.send(file);
+  return request;
 }
 
 byId('files').addEventListener('click', () => {

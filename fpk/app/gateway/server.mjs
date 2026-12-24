@@ -10,14 +10,15 @@ import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import { createExchange } from './exchange.mjs';
+import { createDevices, deviceOrigin, DeviceError } from './devices.mjs';
 import { storageMessage } from './storage.mjs';
 import { join } from 'node:path';
 
 const base='/app/wxdesk/', stream=base+'stream/', api=base+'api/';
 const derive=promisify(scrypt);
 const scryptOptions={N:131072,r:8,p:1,maxmem:192*1024*1024};
-const staticFiles=new Map([['','index.html'],['style.css','style.css'],['ui.js','ui.js'],['storage.js','storage.js'],['environment.js','environment.js'],['profiles.js','profiles.js'],['picker.js','picker.js']]);
-const types={'index.html':'text/html; charset=utf-8','ui.js':'text/javascript; charset=utf-8','storage.js':'text/javascript; charset=utf-8','environment.js':'text/javascript; charset=utf-8','profiles.js':'text/javascript; charset=utf-8','picker.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'};
+const staticFiles=new Map([['','index.html'],['style.css','style.css'],['ui.js','ui.js'],['display.js','display.js'],['drag.js','drag.js'],['drag.css','drag.css'],['storage.js','storage.js'],['environment.js','environment.js'],['profiles.js','profiles.js'],['picker.js','picker.js']]);
+const types={'index.html':'text/html; charset=utf-8','ui.js':'text/javascript; charset=utf-8','display.js':'text/javascript; charset=utf-8','drag.js':'text/javascript; charset=utf-8','drag.css':'text/css; charset=utf-8','storage.js':'text/javascript; charset=utf-8','environment.js':'text/javascript; charset=utf-8','profiles.js':'text/javascript; charset=utf-8','picker.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'};
 const lanError='仅在确认来源为局域网时允许 HTTP。请通过 HTTPS 登录飞牛后重新打开。';
 const originError='工作台地址与飞牛转发的协议、主机或端口不一致。请关闭工作台，从同一个飞牛 HTTPS 地址重新打开。';
 const security={
@@ -143,6 +144,9 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
     account=JSON.parse(await readFile(ownerFile,'utf8'));
     if(!validUid(account?.uid)||!/^[0-9a-f]{32}$/.test(account.salt)||!/^[0-9a-f]{64}$/.test(account.hash))throw Error('invalid account');
   }catch(e){ if(e.code!=='ENOENT')throw e; }
+  const devices=createDevices(stateDir,()=>account);
+  const resolveDesk=id=>id==='1'?primary:profiles?.items.get(id);
+  const deskAvailable=id=>{const item=resolveDesk(id);return !!item&&available(item)};
   const resources=new Map();
   for(const [path,file] of staticFiles)resources.set(base+path,await readFile(new URL('./site/'+file,import.meta.url)));
   const authorization=desk=>'Basic '+Buffer.from('wxdesk:'+desk.internalPassword).toString('base64');
@@ -167,10 +171,12 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   const closeAll=()=>{
     ++generation;
     lan.clear();
+    devices.clear();
     for(const s of sessions.values())closeOne(s);
   };
   function startDesk(desk){
     desk.storage?.start(account?.uid,()=>{
+      devices.clear(desk.id);
       for(const s of sessions.values())if(s.desk===desk)closeOne(s);
     });
   }
@@ -212,16 +218,25 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       return s;
     }
   }
-  function grant(res,h,proto,desk=primary,expiresAt=Date.now()+lifetimeMs){
+  function sendCookie(res,session,body){
+    const {name,token,proto}=session;
+    return json(res,200,body,{'Set-Cookie':name+'='+token+'; Path='+base+
+      '; HttpOnly; SameSite=Strict'+(proto==='https'?'; Secure':'')});
+  }
+  function grant(res,h,proto,desk=primary,expiresAt=Date.now()+lifetimeMs,deviceId,body={ok:true}){
     const previous=currentSession(h);
     if(previous)closeOne(previous);
+    if(deviceId){
+      const active=[...sessions.values()].filter(s=>s.deviceId===deviceId);
+      if(active.length>=8)closeOne(active[0]);
+    }
     const token=randomBytes(32).toString('base64url');
     const forwardClient=Boolean(h[forward]);
     const name=cookieName(proto,forwardClient);
-    sessions.set(token,{token,name,host:h.host,proto,forwardClient,controller:new AbortController(),
-      desk,connections:new Set(),pairState:'none',expiresAt,touched:Date.now()});
-    return json(res,200,{ok:true},{'Set-Cookie':name+'='+token+'; Path='+base+
-      '; HttpOnly; SameSite=Strict'+(proto==='https'?'; Secure':'')});
+    const session={token,name,host:h.host,proto,forwardClient,controller:new AbortController(),
+      desk,deviceId,connections:new Set(),pairState:'none',expiresAt,touched:Date.now()};
+    sessions.set(token,session);
+    return sendCookie(res,session,body);
   }
   function upstream(req,desk,ws=false){
     const headers={
@@ -272,9 +287,16 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
     }
     if(proto==='invalid')return fail(res,403,originError);
     if(proto==='http'&&!local)return fail(res,403,lanError);
+    // forwardHeaders has already required a loopback TLS terminator and a
+    // matching Origin whenever present. POST routes also require Origin.
+    const deviceAuth=h[forward]&&proto==='https'&&deviceOrigin('https://'+h.host);
     const active=currentSession(h);
     const desk=active?.desk??primary;
     const {storage,environment}=desk;
+    if(method==='GET'&&url===api+'devices'){
+      if(!active||h[forward])return fail(res,403,'请从飞牛桌面管理受信任设备。');
+      return json(res,200,{devices:devices.list(desk.id)});
+    }
     if(method==='GET'&&url===api+'profiles'){
       if(!profiles||!active||h[forward])return fail(res,403,'请从飞牛桌面管理微信账号。');
       return json(res,200,{profiles:publicProfiles()});
@@ -292,6 +314,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         ...(unlocked&&available(desk)&&environment?{environment:environment.status(online)}:{}),
         ...(unlocked?{sessionCount:sessions.size,...(!h[forward]?{pairState:session.pairState}:{})}:{}),
         ...(lanPassword?{lanPassword:true}:{}),
+        ...(deviceAuth?{deviceAuth:true}:{}),
         setup:!h[forward]&&!account,allowHttp:(!h[forward]||h['x-forwarded-proto']==='http')&&local,
         forwardClient:Boolean(h[forward]),forwardMode,forwardPort:forwardMode==='off'?0:forwardPort,
         unlocked,expiresAt:unlocked?session.expiresAt:0,ready:unlocked&&online});
@@ -330,8 +353,34 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       const epoch=generation;
       let body;
       try{body=await parseBody(req)}catch{return fail(res,400,'请求格式错误。')}
-      if(epoch!==generation)return fail(res,401,'工作台已锁定，请重试。');
+      const trustedLogin=url===api+'device-challenge'||url===api+'device-login';
+      if(epoch!==generation)return fail(res,trustedLogin?409:401,'工作台已锁定，请重试。');
       const session=currentSession(h);
+      if(trustedLogin){
+        if(!deviceAuth)return fail(res,403,'受信任设备仅支持 HTTPS 转发地址。');
+        if(url===api+'device-challenge'){
+          if(Object.keys(body).length!==1)return fail(res,400,'设备请求格式无效。');
+          return json(res,200,{nonce:devices.challenge(h.origin,body.id)});
+        }
+        if(Object.keys(body).length!==4)return fail(res,400,'设备请求格式无效。');
+        const selected=resolveDesk(devices.login(h.origin,body,deskAvailable));
+        const {id}=body;
+        const renewed=session?.deviceId===id&&session?.desk===selected;
+        const result={ok:true,trusted:true,id,renewed};
+        if(renewed){
+          session.touched=Date.now();
+          session.expiresAt=session.touched+lifetimeMs;
+          return sendCookie(res,session,result);
+        }
+        return grant(res,h,proto,selected,undefined,id,result);
+      }
+      if(url===api+'devices/revoke'){
+        if(!session||h[forward])return fail(res,403,'请从飞牛桌面管理受信任设备。');
+        if(Object.keys(body).length!==1)return fail(res,400,'设备请求格式无效。');
+        devices.revoke(session.desk.id,body.id);
+        for(const s of sessions.values())if(s.deviceId===body.id)closeOne(s);
+        return json(res,200,{ok:true});
+      }
       if(url===api+'profiles'||url===api+'profiles/select'){
         if(!profiles||h[forward]||!session)return fail(res,403,'请从飞牛桌面管理微信账号。');
         if(Object.keys(body).length!==1)return fail(res,400,'账号参数无效。');
@@ -356,20 +405,23 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       }
       if(url===api+'pair'){
         if(h[forward]||forwardMode==='off'||!session||!available(desk))return fail(res,403,'仅限已解锁的飞牛工作台生成配对码。');
+        if(Object.keys(body).some(k=>k!=='trusted'||typeof body[k]!=='boolean'))return fail(res,400,'配对参数无效。');
+        const trusted=body.trusted===true;
+        if(trusted&&(proto!=='https'||forwardMode==='lan'))return fail(res,403,'请在飞牛 HTTPS 桌面签发受信任设备配对码。');
         if(session.expiresAt-Date.now()<120000)return fail(res,409,'会话即将结束，请锁定后重新解锁，再生成配对码。');
         const code=randomBytes(12).toString('base64url');
         const expiresAt=Date.now()+120000;
         session.touched=Date.now();
         endInvitation('expired');
         session.pairState='pending';
-        invitation={owner:session,code,expiresAt,attempts:0};
+        invitation={owner:session,code,expiresAt,attempts:0,trusted};
         // Only the bound owner receives addresses, never the public status endpoint.
-        const ips=forwardMode==='auto'?forwardAddresses():forwardMode==='lan'?[forwardIP]:[];
+        const ips=trusted?[]:forwardMode==='auto'?forwardAddresses():forwardMode==='lan'?[forwardIP]:[];
         const preferred=hostName(h.host);
         const addresses=[...new Set(ips.filter(privateV4))]
           .sort((a,b)=>Number(b===preferred)-Number(a===preferred))
           .map(ip=>'http://'+ip+':'+forwardPort+base);
-        return json(res,200,{ok:true,code,expiresAt,address:addresses[0],addresses});
+        return json(res,200,{ok:true,code,expiresAt,address:addresses[0],addresses,...(trusted?{trusted:true}:{})});
       }
       if(url===api+'redeem'){
         expire();
@@ -379,8 +431,16 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
           if(h[forward]&&invitation&&++invitation.attempts>=8)endInvitation('expired');
           return fail(res,403,'配对码无效或已过期，请在飞牛工作台重新获取。');
         }
-        // Consume exactly once before granting this device its own cookie.
+        // The issuer, never the redeeming client, sets the code's authority.
+        // Extra keys on an ordinary code cannot upgrade its session.
         const selected=invitation.owner.desk;
+        if(invitation.trusted){
+          if(!deviceAuth)return fail(res,403,'请使用 HTTPS 转发地址绑定受信任设备。');
+          if(Object.keys(body).length!==3)return fail(res,400,'请使用支持设备授权的客户端完成配对。');
+          const id=devices.enroll(selected.id,h.origin,body);
+          endInvitation('used');
+          return grant(res,h,proto,selected,undefined,id,{ok:true,trusted:true,id});
+        }
         endInvitation('used');
         return grant(res,h,proto,selected);
       }
@@ -389,7 +449,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         const name=session.name;
         if(url===api+'lock-all'){
           if(h[forward])return fail(res,403,'仅可在飞牛桌面锁定全部会话。');
-          closeAll();
+          try{devices.pauseAll()}finally{closeAll()}
         }else closeOne(session);
         return json(res,200,{ok:true},{'Set-Cookie':name+'=; Path='+base+'; HttpOnly; SameSite=Strict; Max-Age=0'+(proto==='https'?'; Secure':'')});
       }
@@ -461,7 +521,11 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
         return;
       }
       if(!accept(req))return fail(res,403,privateV4(req.socket.localAddress)?'请使用飞牛的局域网地址直连。':'转发服务要求同机 HTTPS 反向代理。');
-      handle(req,res).catch(()=>{if(res.headersSent)res.destroy();else fail(res,500,'工作台暂时不可用，请检查应用私有目录权限和剩余空间。')});
+      handle(req,res).catch(error=>{
+        if(res.headersSent)res.destroy();
+        else if(error instanceof DeviceError)fail(res,error.status,error.message);
+        else fail(res,500,'工作台暂时不可用，请检查应用私有目录权限和剩余空间。');
+      });
     });
     server.on('upgrade',(req,client,head)=>{
       const h=req.headers;

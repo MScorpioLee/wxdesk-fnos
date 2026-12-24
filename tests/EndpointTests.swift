@@ -52,6 +52,26 @@ struct EndpointTests {
             precondition((try? Endpoint(raw)) == nil, "unexpected address: \(raw)")
         }
 
+        let remembered = "https://nas.example.test:9443"
+        let prefilled = try Endpoint.initial(arguments: ["WxDesk", "-server", "10.32.0.2"], remembered: remembered)
+        precondition(prefilled?.origin == "http://10.32.0.2:18790")
+        let saved = try Endpoint.initial(arguments: ["WxDesk", "-ApplePersistenceIgnoreState", "YES"],
+                                         remembered: remembered)
+        precondition(saved?.origin == remembered)
+        let absent = try Endpoint.initial(arguments: ["WxDesk", "unrelated.example.test"], remembered: nil)
+        precondition(absent == nil)
+        for raw in bad {
+            let discarded = try Endpoint.initial(arguments: ["WxDesk"], remembered: raw)
+            precondition(discarded == nil)
+        }
+        for args in [["-server"], ["-server", remembered, "-server", "10.0.0.1"]] +
+            bad.map({ ["-server", $0] }) {
+            do {
+                _ = try Endpoint.initial(arguments: ["WxDesk"] + args, remembered: remembered)
+                preconditionFailure("Invalid arguments unexpectedly prefilled an address")
+            } catch {}
+        }
+
         let desk = try Endpoint("https://nas.example:9443")
         let prefix = desk.base.absoluteString
         for tail in ["", "stream/", "api/status", "api/files/download?box=inbox&name=%E5%90%88%E5%90%8C%20100%25.pdf", "stream/?a=%2F"] {

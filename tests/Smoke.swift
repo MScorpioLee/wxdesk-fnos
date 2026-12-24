@@ -31,6 +31,9 @@ import WebKit
               let url=config["url"],let code=config["code"],url.hasPrefix("http://127.0.0.1:"),
               let lan=config["lanUrl"],lan.hasPrefix("http://127.0.0.1:"),
               let port=URL(string:lan)?.port else {fail("config")}
+        guard app.login.address.stringValue == (try? Endpoint(url))?.origin,
+              app.login.code.stringValue.isEmpty,app.web==nil else {fail("server prefill")}
+        print("OK validated -server address without credentials or auto-login")
         func address(_ value:String) {
             app.login.address.stringValue=value
             app.login.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:app.login.address))
@@ -68,6 +71,7 @@ import WebKit
         }
         guard let view=app.web else{fail("missing view")}
         guard !view.configuration.websiteDataStore.isPersistent else {fail("persistent storage")}
+        guard app.rememberedOrigin == (try? Endpoint(url))?.origin else {fail("saved server")}
         func js(_ expression:String)async->Bool{
             (try? await view.evaluateJavaScript(expression)) as? Bool == true
         }
@@ -80,18 +84,130 @@ import WebKit
         await wait("desktop receives an independent browser controller ID"){
             await js("new RegExp('^[0-9a-f]{32}$').test(document.querySelector('#screen iframe').contentWindow.sessionStorage.getItem('selkies_tab_id'))")
         }
+        guard let menu=NSApp.mainMenu?.items.compactMap({ $0.submenu }).first(where: { $0.title=="画面" }),
+              let sharp=menu.item(withTitle:"自动适配并高清"),let smooth=menu.item(withTitle:"流畅")
+              else {fail("native display menu")}
+        guard let full=NSApp.windowsMenu?.item(withTitle:"进入全屏") else {fail("full screen menu")}
+        guard full.keyEquivalent=="f",full.keyEquivalentModifierMask==[.command,.control],
+              app.validateMenuItem(full) else {fail("full screen shortcut")}
+        await wait("bundled controller works without a server display script"){
+            guard sharp.isEnabled && sharp.state == .on && smooth.state == .off else{return false}
+            return await js("""
+            (() => {
+              const frame = document.querySelector('#screen iframe');
+              if (!frame || document.querySelector('script[src*="display.js"]') ||
+                  frame.contentWindow.wxdeskDisplay || window.wxdeskDisplay?.getMode() !== 'sharp') return false;
+              window.probeFrameDocument = frame.contentDocument;
+              const settings = frame.contentWindow.received?.filter(e => e.type === 'settings');
+              return settings?.length === 1 && settings[0].settings.video_lossless_still === true;
+            })()
+            """)
+        }
+        for size in [NSSize(width:720,height:470), NSSize(width:920,height:640)] {
+            app.window.setContentSize(size)
+            await wait("web view and stream fill the resized content area"){
+                guard view.bounds.size == size else{return false}
+                return await js("""
+                (() => {
+                  const frame = document.querySelector('#screen iframe'), screen = document.querySelector('#screen');
+                  return innerWidth === \(Int(size.width)) && innerHeight === \(Int(size.height)) &&
+                    frame.contentDocument === window.probeFrameDocument &&
+                    frame.clientWidth === screen.clientWidth && frame.clientHeight === screen.clientHeight &&
+                    frame.clientWidth === innerWidth && Math.abs(frame.getBoundingClientRect().bottom - innerHeight) < 1 &&
+                    frame.contentWindow.received.filter(e => e.type === 'settings').length === 1;
+                })()
+                """)
+            }
+        }
+        for (choice,mode,count) in [(smooth,"smooth",2),(sharp,"sharp",3)] {
+            menu.performActionForItem(at:menu.index(of:choice))
+            await wait("native \(mode) option changes the same stream once"){
+                guard choice.state == .on else{return false}
+                return await js("""
+                (() => {
+                  const frame = document.querySelector('#screen iframe');
+                  const events = frame.contentWindow.received;
+                  return window.wxdeskDisplay.getMode() === '\(mode)' && frame.contentDocument === window.probeFrameDocument &&
+                    events.filter(e => e.type === 'settings').length === \(count) &&
+                    events.filter(e => e.type === 'setUseCssScaling').at(-1).value === \(mode == "smooth");
+                })()
+                """)
+            }
+        }
+        guard await js("""
+            (() => {
+              const tab=document.getElementById('tool-tab'),bar=document.getElementById('desk-tools');
+              const frame=document.querySelector('#screen iframe');
+              if(tab.hidden || getComputedStyle(bar).visibility!=='hidden' || frame.clientHeight!==innerHeight)return false;
+              tab.click();
+              if(getComputedStyle(bar).visibility!=='visible' || frame.clientHeight!==innerHeight)return false;
+              tab.click();return true;
+            })()
+            """) else {fail("floating toolbar")}
+        print("OK chat-only mode with no geometry change on menu toggle")
         app.files()
         await wait("file listing"){await js("Boolean(document.querySelector('#help[open] #file-list a[download]'))")}
+        guard let desktop=view as? DeskWebView,let endpoint=app.endpoint else {fail("missing desktop")}
+        let path=endpoint.origin+"/app/wxdesk/api/files/download?box=inbox&name="
+        for link in ["https://other.invalid/app/wxdesk/api/files/download?box=inbox&name=x",path+"%2Fprivate",path+"..",path+"%00file",path+"a&name=x"] {
+            if DeskAttachment(link,server:endpoint) != nil {fail("unsafe drag link")}
+        }
+        await wait("Finder drag handle on visible NAS row"){desktop.visibleHandles>0}
+        let promised=root.appendingPathComponent("from-promise.txt")
+        do {
+            try await desktop.testDrop(to:promised)
+            guard try Data(contentsOf:promised)==Data("wxdesk-test".utf8) else{fail("promise data")}
+            do {try await desktop.testDrop(to:promised);fail("promise overwrite")} catch {}
+            print("OK promised download, origin, path and no-overwrite checks")
+        } catch {print(error.localizedDescription);fail("promise write")}
         _=await js("document.querySelector('#file-list a[download]').click(); true")
         await wait("download delegate + byte check"){(try? Data(contentsOf:self.destination))==Data("wxdesk-test".utf8)}
         do {try Data("send-check".utf8).write(to:upload,options:.withoutOverwriting)} catch {fail("test upload")}
         _=await js("document.getElementById('choose-file').click(); true")
         await wait("upload + outbox refresh"){await js("document.querySelector('#file-list')?.textContent.includes('测试上传.txt')===true")}
         _=await js("document.querySelector('#close-help').click(); true")
+        await wait("drawer closed, native handles removed"){desktop.visibleHandles==0}
+        guard await js("""
+          (() => {
+            const child=document.querySelector('#screen iframe').contentWindow;
+            child.clipboard_enabled=true; child.sent=[]; child.webrtcInput={send:s=>child.sent.push(s)};
+            const c=child.document.createElement('canvas'); c.width=320; c.height=240; c.id='videoCanvas';
+            c.getContext('2d').fillRect(0,0,320,240);child.document.body.append(c);
+            const dt=new DataTransfer();
+            for(const name of ['拖放 1.txt','拖放+2.txt'])dt.items.add(new File(['test-drop'],name));
+            c.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));
+            return true;
+          })()
+          """) else {fail("drop setup")}
+        await wait("multi-file drop inside stream + ordered file paste without Enter"){
+            await js("""
+                (() => {
+                  const a=document.querySelector('#screen iframe').contentWindow.sent;
+                  if(a.length!==5||!a[0].startsWith('cb,text/uri-list,'))return false;
+                  const files=decodeURIComponent(atob(a[0].split(',')[2]));
+                  return files.includes('/待发送/拖放 1.txt') && files.includes('/待发送/拖放+2.txt') &&
+                     a.slice(1).join(' ')==='kd,65507 kd,118 ku,118 ku,65507' && !document.querySelector('#help').open;
+                })()
+                """)
+        }
+        app.captureChat()
+        await wait("screenshot action covers the remote frame only"){await js("document.querySelector('#shot').open")}
+        guard await js("""
+            (() => {
+               const a=document.querySelector('#screen iframe').contentWindow.sent;
+               const canvas=document.querySelector('#shot canvas'),r=canvas.getBoundingClientRect();
+               canvas.setPointerCapture=()=>{};
+               for(const [name,x] of [['pointerdown',5],['pointermove',40],['pointerup',80]])
+                 canvas.dispatchEvent(new PointerEvent(name,{clientX:r.x+x,clientY:r.y+x,button:0}));
+               return !document.querySelector('#shot').open && a[5]?.startsWith('cb,image/png,iVBOR') &&
+                  a.slice(6).join(' ')==='kd,65507 kd,118 ku,118 ku,65507';
+            })()
+            """) else {fail("capture selection")}
+        print("OK screenshot crop + ordered image paste without Enter")
         app.click("lock")
         await wait("server lock"){await js("Boolean(document.querySelector('#gate:not([hidden]) #code-field:not([hidden])'))")}
         app.disconnect()
-        guard app.web==nil && app.login.code.stringValue.isEmpty else {fail("disconnect")}
+        guard app.web==nil && app.login.code.stringValue.isEmpty && !sharp.isEnabled else {fail("disconnect")}
         print("OK detached")
         address(lan)
         app.login.code.stringValue=code
@@ -110,6 +226,26 @@ import WebKit
         await wait("direct desktop after password login"){
             guard let direct=app.web else {return false}
             let check="Boolean(document.querySelector('#workspace:not([hidden]) #screen iframe')?.contentDocument?.getElementById('mock-screen'))"
+            return (try? await direct.evaluateJavaScript(check)) as? Bool == true
+        }
+        guard app.rememberedOrigin == (try? Endpoint(lan))?.origin else {fail("last successful address")}
+        await wait("new gateway and bundled controller coexist without duplicate updates"){
+            guard let direct=app.web else{return false}
+            let check="""
+            (() => {
+              const frame = document.querySelector('#screen iframe');
+              const received = frame.contentWindow.received;
+              if (!document.querySelector('script[src*="display.js"]') ||
+                  received?.filter(e => e.type === 'settings').length !== 1) return false;
+              window.wxdeskDisplay.setMode('smooth');
+              return true;
+            })()
+            """
+            return (try? await direct.evaluateJavaScript(check)) as? Bool == true
+        }
+        await wait("page choice updates native menu"){
+            guard let direct=app.web,smooth.state == .on,sharp.state == .off else{return false}
+            let check="document.querySelector('#screen iframe').contentWindow.received.filter(e => e.type === 'settings').length === 2"
             return (try? await direct.evaluateJavaScript(check)) as? Bool == true
         }
         app.disconnect()

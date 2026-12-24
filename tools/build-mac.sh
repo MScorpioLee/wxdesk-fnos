@@ -8,6 +8,7 @@ app="$tmp/$pkg"
 icon="$tmp/AppIcon.iconset"
 mkdir -p "$icon" "$app/Contents/"{MacOS,Resources} dist
 cp macos/Info.plist "$app/Contents/Info.plist"
+cp fpk/app/gateway/site/display.js "$app/Contents/Resources/display.js"
 for points in 16 32 128 256 512; do
     for scale in 1 2; do
         suffix=''
