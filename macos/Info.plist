@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>local.wxdesk.mac</string>
+  <key>CFBundleExecutable</key><string>WxDesk</string>
+  <key>CFBundleName</key><string>微信工作台</string>
+  <key>CFBundleDisplayName</key><string>微信工作台</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleLocalizations</key><array><string>zh_CN</string></array>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>20</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>仅连接你填写的飞牛工作台地址，在局域网内显示微信画面和收发文件。</string>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSHumanReadableCopyright</key><string>个人 NAS 测试版 · 非腾讯或飞牛官方产品</string>
+</dict></plist>

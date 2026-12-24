@@ -1,0 +1,13 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "wxdesk"
+      }
+    ]
+  },
+  "api-scope": [
+    "trim.file.sharedAccess",
+    "trim.file.userAcl"
+  ]
+}

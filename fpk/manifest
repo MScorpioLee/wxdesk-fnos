@@ -1,0 +1,16 @@
+appname               = wxdesk
+version               = 0.2.4
+display_name          = 微信工作台
+desc                  = 先安装轻量工作台。首次打开后选择存储目录，按需下载安装微信环境，支持多端同时操作。
+platform              = all
+source                = thirdparty
+maintainer            = wxdesk
+distributor           = wxdesk
+os_min_version        = 1.2.0401
+desktop_uidir         = ui
+desktop_applaunchname = wxdesk.Application
+ctl_stop              = true
+checkport             = false
+micro_app                  = true
+disable_authorization_path = false
+install_dep_apps           = nodejs_v22

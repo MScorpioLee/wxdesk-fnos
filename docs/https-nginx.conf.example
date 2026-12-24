@@ -1,0 +1,40 @@
+# 示例给同一台 NAS 上的 Nginx 使用。以下内容放在 http 上下文内。
+# 请替换域名、证书和密钥路径。端口应与安装向导相同。
+# 若已有 HTTPS 虚拟主机，请合并相关配置。无需创建 HTTP 入口。
+map $http_upgrade $wxdesk_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name wx.example.com;
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log off;
+
+    location ^~ /app/wxdesk/ {
+        client_max_body_size 1g;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $wxdesk_connection;
+        proxy_set_header X-Trim-Userid "";
+        proxy_set_header X-Trim-Isadmin "";
+        proxy_set_header X-Trim-Username "";
+        proxy_set_header X-Trim-Token "";
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        # 不加尾斜杠，保留完整的 /app/wxdesk/ 路径。
+        proxy_pass http://127.0.0.1:18790;
+    }
+
+    location / { return 404; }
+}

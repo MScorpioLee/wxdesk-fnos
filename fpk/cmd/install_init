@@ -1,0 +1,14 @@
+#!/bin/bash
+# Validate before installation. The callback repeats this before touching disk.
+set -eu
+export LC_ALL=C
+fail() {
+    if [[ -n ${TRIM_TEMP_LOGFILE-} ]]; then printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"
+    else printf '%s\n' "$1" >&2; fi
+    exit 1
+}
+port=${wizard_forward_port-18790}
+[[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port>=1024 && port<=65535)) ||
+    fail '转发端口必须为 1024 至 65535 之间的整数。'
+# No project declaration or image pull during package installation.
+exit 0

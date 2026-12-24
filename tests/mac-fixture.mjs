@@ -1,0 +1,191 @@
+// Standalone, disposable HTTP fixture for the TEST build of the macOS client.
+// Usage: node tests/mac-fixture.mjs /path/to/a/new/private/config.json
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import {
+  closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  rmSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { createServer, request } from 'node:http';
+import { join, resolve } from 'node:path';
+import { createGateway } from '../fpk/app/gateway/server.mjs';
+
+process.umask(0o077);
+if (!process.argv[2]) {
+  console.error('Provide a new temporary JSON file path.');
+  process.exit(2);
+}
+const output = resolve(process.argv[2]);
+const temp = mkdtempSync('/tmp/wxd-mac-');
+const nasSocket = join(temp, 'nas.sock');
+const upstreamSocket = join(temp, 'mock.sock');
+const shareRoot = join(temp, 'share');
+const stateDir = join(temp, 'state');
+const loopback = '127.0.0.1';
+const base = '/app/wxdesk/';
+const servers = [];
+let outputId;
+
+process.on('exit', () => {
+  try {
+    const current = lstatSync(output, { throwIfNoEntry: false });
+    if (outputId && current && current.dev === outputId.dev && current.ino === outputId.ino) {
+      unlinkSync(output);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+function stop(code) {
+  for (const server of servers) {
+    server.emit('wxdesk:lock');
+    server.close();
+    server.closeAllConnections();
+  }
+  process.exit(code);
+}
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => stop(0));
+setTimeout(() => stop(0), 180000);
+
+async function listen(server, socketPath) {
+  servers.push(server);
+  if (socketPath) server.listen(socketPath);
+  else server.listen(0, loopback);
+  await once(server, 'listening');
+  return server.address();
+}
+
+// The simulated fnOS identity is confined to a private Unix socket.
+async function ownerRequest(action, data, cookie) {
+  const req = request({
+    socketPath: nasSocket, path: base + 'api/' + action, agent: false,
+    method: data ? 'POST' : 'GET', signal: AbortSignal.timeout(10000),
+    headers: {
+      Host: 'fixture.test', Origin: 'https://fixture.test', 'X-Forwarded-Proto': 'https',
+      'X-Trim-Userid': '1001', 'X-Trim-Isadmin': 'true', 'X-Wxdesk': '1',
+      'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}),
+    },
+  });
+  const pending = once(req, 'response');
+  req.end(data && JSON.stringify(data));
+  const [res] = await pending;
+  let text = '';
+  res.setEncoding('utf8');
+  for await (const part of res) text += part;
+  if (res.statusCode !== 200) throw Error('Fixture initialization failed');
+  return { data: JSON.parse(text), cookie: res.headers['set-cookie']?.[0].split(';')[0] };
+}
+
+function localAdapter() {
+  // WebKit rejects a __Secure- cookie on HTTP even when Secure is removed.
+  // Translate just the paired cookie, keeping all other localhost cookies out.
+  const paired = '__Secure-wxdesk_paired';
+  const alias = 'wxdesk_test_' + randomBytes(10).toString('hex');
+  let targetPort;
+  const server = createServer((req, res) => {
+    const host = loopback + ':' + server.address().port;
+    const origin = 'http://' + host;
+    const path = req.url.split('?')[0];
+    if (!targetPort || req.socket.remoteAddress !== loopback || req.socket.localAddress !== loopback ||
+        req.headers.host !== host || (req.headers.origin && req.headers.origin !== origin) ||
+        (req.method !== 'GET' && req.method !== 'POST') ||
+        !(path === '/' || path === base.slice(0, -1) || path.startsWith(base))) {
+      res.writeHead(403).end();
+      return;
+    }
+    const headers = { host, 'x-forwarded-proto': 'https' };
+    if (req.headers.origin || req.method === 'POST') headers.origin = 'https://' + host;
+    for (const key of ['accept', 'content-type', 'content-length', 'x-wxdesk', 'sec-fetch-site']) {
+      if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+    }
+    const match = (req.headers.cookie || '').split(';').map(c => c.trim())
+      .find(c => c.startsWith(alias + '='));
+    if (match) headers.cookie = paired + match.slice(alias.length);
+    const proxy = request({
+      host: loopback, port: targetPort, method: req.method, path: req.url, agent: false, headers,
+    });
+    const fail = () => {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) res.destroy();
+      else res.writeHead(502).end();
+    };
+    proxy.on('error', fail);
+    req.on('error', () => proxy.destroy());
+    res.on('close', () => proxy.destroy());
+    proxy.on('response', upstream => {
+      upstream.on('error', fail);
+      const h = { ...upstream.headers };
+      for (const key of ['connection', 'keep-alive', 'transfer-encoding']) delete h[key];
+      if (h['set-cookie']) {
+        h['set-cookie'] = h['set-cookie'].filter(c => c.startsWith(paired + '='))
+          .map(c => alias + c.slice(paired.length).replace(/;\s*Secure(?=;|$)/gi, ''));
+      }
+      // The real production status refuses HTTP. Reflect the test-only HTTP
+      // transport to the local page without changing gateway authorization.
+      if (path === base + 'api/status' && upstream.statusCode === 200) {
+        let text = '';
+        upstream.setEncoding('utf8');
+        upstream.on('data', part => { text += part; });
+        upstream.on('end', () => {
+          try {
+            const state = JSON.parse(text);
+            if (state.forwardClient !== true || state.forwardMode !== 'auto') return fail();
+            const body = JSON.stringify({ ...state, allowHttp: true });
+            h['content-length'] = Buffer.byteLength(body);
+            res.writeHead(200, h).end(body);
+          } catch { fail(); }
+        });
+      } else {
+        res.writeHead(upstream.statusCode, h);
+        upstream.pipe(res);
+      }
+    });
+    req.pipe(proxy);
+  });
+  return { server, connect(port) { targetPort = port; } };
+}
+
+async function boot() {
+  mkdirSync(stateDir);
+  mkdirSync(join(shareRoot, '收件'), { recursive: true });
+  mkdirSync(join(shareRoot, '待发送'));
+  writeFileSync(join(shareRoot, '收件', '测试附件.txt'), 'wxdesk-test', { flag: 'wx' });
+  const internalPassword = randomBytes(32).toString('hex');
+  const expected = 'Basic ' + Buffer.from('wxdesk:' + internalPassword).toString('base64');
+  await listen(createServer((req, res) => {
+    if (req.headers.authorization !== expected || req.url.split('?')[0] !== base + 'stream/') {
+      res.writeHead(403).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><meta charset="utf-8"><main id="mock-screen">本机模拟画面</main>');
+  }), upstreamSocket);
+
+  const adapter = localAdapter();
+  const { port } = await listen(adapter.server);
+  const gateway = await createGateway({
+    stateDir, shareRoot, internalPassword, upstreamSocket,
+    forwardMode: 'auto', forwardPort: port,
+  });
+  await listen(gateway, nasSocket);
+  adapter.connect((await listen(gateway.forwardServer)).port);
+  const { cookie } = await ownerRequest('setup', { password: 'A1-' + randomBytes(24).toString('hex') });
+  if (!cookie) throw Error('Missing initial session');
+  const { data: { code } } = await ownerRequest('pair', {}, cookie);
+  if (!/^[A-Za-z0-9_-]{16}$/.test(code)) throw Error('Invalid fixture code');
+  // Model one owner heartbeat so the 100-second idle timeout does not shorten
+  // the original 120-second pairing window. It cannot extend an issued code.
+  setTimeout(() => ownerRequest('status', undefined, cookie).catch(() => {}), 60000);
+  const fd = openSync(output, 'wx', 0o600);
+  try {
+    outputId = fstatSync(fd);
+    writeFileSync(fd, JSON.stringify({ url: 'http://' + loopback + ':' + port + base, code }));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+boot().catch(() => {
+  console.error('Local macOS fixture could not start. Use a new, writable temporary file path.');
+  stop(1);
+});

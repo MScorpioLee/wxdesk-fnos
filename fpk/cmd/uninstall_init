@@ -1,0 +1,3 @@
+#!/bin/bash
+# Leave all data retention choices to fnOS.
+exit 0

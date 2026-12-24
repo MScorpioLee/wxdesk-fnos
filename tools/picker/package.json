@@ -1,0 +1,15 @@
+{
+  "name": "wxdesk-folder-picker",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test picker.test.mjs"
+  },
+  "dependencies": {
+    "@trimjs/web-app": "0.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

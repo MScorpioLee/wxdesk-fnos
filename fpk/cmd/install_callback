@@ -1,0 +1,110 @@
+#!/bin/bash
+# fnOS supplies the private application root and the single ACL-managed share.
+set -u -o pipefail
+export LC_ALL=C
+fail() {
+    if [[ -n ${TRIM_TEMP_LOGFILE-} ]]; then
+        printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"
+    else
+        printf '%s\n' "$1" >&2
+    fi
+    exit 1
+}
+
+# Keep every data-directory operation under the application identity.
+if (( EUID == 0 )); then
+    uid=$(id -u docker-wxdesk) || fail '找不到应用专用用户。'
+    gid=$(id -g docker-wxdesk) || fail '找不到应用专用组。'
+    [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] || fail '应用用户不正确。'
+    export TRIM_UID="$uid" TRIM_GID="$gid"
+    exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs /bin/bash "$0"
+fi
+/bin/bash "$(dirname -- "$0")/install_init" || exit 1
+root=${TRIM_PKGVAR-}
+[[ $root == /* && $root != / && -d $root ]] || fail '飞牛应用数据目录不可用，请检查安装卷。'
+uid=${TRIM_UID:-$(id -u)}
+gid=${TRIM_GID:-$(id -g)}
+[[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] ||
+    fail '无法确认飞牛应用用户，请检查应用权限配置。'
+if (( EUID != 0 )) && [[ $uid != "$(id -u)" || $gid != "$(id -g)" ]]; then
+    fail '安装脚本与飞牛应用用户身份不匹配。'
+fi
+
+umask 077
+# Keep the parent private even when the desktop image adjusts its HOME mode.
+for name in gateway profile internal transport mounts mounts/empty-profile mounts/empty-exchange; do
+    dir="$root/$name"
+    [[ ! -L $dir ]] || fail '私有目录指向符号链接，已停止初始化。'
+    if [[ ! -d $dir ]]; then
+        mkdir -- "$dir" || fail '创建微信私有目录失败，请检查空间及应用用户权限。'
+    fi
+    chmod 700 "$dir" || fail '无法限制微信私有目录的访问权限。'
+done
+
+# Only create missing files. Reject a stale package identity or a damaged secret.
+init_internal() {
+    local path="$root/internal/$1" value=$2 size expected
+    if [[ ! -e $path && ! -L $path ]]; then
+        if [[ $1 == password ]]; then
+            value=$(od -An -v -N32 -tx1 /dev/urandom | tr -d '[:space:]') ||
+                fail '生成内部服务密钥失败。'
+            [[ $value =~ ^[0-9a-f]{64}$ ]] || fail '生成的内部服务密钥格式异常。'
+        fi
+        (set -C; printf '%s' "$value" > "$path") || fail '创建内部服务配置失败。'
+    fi
+    [[ -f $path && ! -L $path ]] || fail '内部服务配置必须为普通文件。'
+    size=$(wc -c < "$path") || fail '无法读取内部服务配置。'
+    expected=${#value}
+    if [[ $1 == password ]]; then expected=64; fi
+    # Permit one trailing LF, never a leading LF or a NUL byte.
+    if (( size == expected + 1 )); then
+        [[ $(tail -c 1 "$path" | od -An -tx1 | tr -d '[:space:]') == 0a ]] ||
+            fail '内部服务配置末尾有非法字符，已保留原文件。'
+    elif (( size != expected )); then
+        fail '内部服务配置格式异常，已保留原文件。'
+    fi
+    if [[ $1 == password ]]; then
+        grep -aEq '^[0-9a-f]{64}$' "$path" ||
+            fail '已有内部服务密钥格式异常，已保留原文件，请从备份恢复。'
+    elif [[ $1 == uid || $1 == gid ]]; then
+        grep -aFxq -- "$value" "$path" ||
+            fail '应用用户编号已变更，已保留原配置，请检查目录所有权。'
+    else
+        grep -aFxq -- "$value" "$path" || fail '所选文件夹与已保留的资料不一致，请沿用原配置。'
+    fi
+    chmod 600 "$path" || fail '无法限制内部服务配置的访问权限。'
+}
+init_internal uid "$uid"
+init_internal gid "$gid"
+init_internal password ''
+
+# Ignore retired mode/IP fields, including values left by an earlier build.
+# An upgrade without a wizard must retain the previously selected port.
+settings="$root/internal"
+file="$settings/forward_port"
+[[ ! -L $file && ( ! -e $file || -f $file ) ]] || fail '转发端口配置文件异常。'
+port=18790
+if [[ -n ${wizard_forward_port+x} ]]; then
+    port=$wizard_forward_port
+elif [[ -e $file ]]; then
+    port=$(cat -- "$file") || fail '无法读取原转发端口。'
+fi
+wizard_forward_port="$port" /bin/bash "$(dirname -- "$0")/install_init" || exit 1
+tmp=$(mktemp "$settings/.port.XXXXXXXX") || fail '无法保存转发端口。'
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s' "$port" > "$tmp" || fail '无法写入转发端口。'
+mv -f -- "$tmp" "$file" || fail '保存转发端口失败。'
+trap - EXIT
+# Initial placeholders are replaced after storage authorization. Never dereference or chmod the
+# destination of a previous link during installation or an upgrade.
+for kind in profile exchange; do
+    link="$root/mounts/$kind"
+    if [[ -L $link && ! -d $link ]]; then
+        # Remove the private, broken link only, never its target.
+        unlink -- "$link" || fail '无法重置已失效的容器存储入口。'
+    fi
+    if [[ ! -L $link ]]; then
+        [[ ! -e $link ]] && ln -s -- "empty-$kind" "$link" || fail '无法创建容器存储入口，请检查应用私有目录。'
+    fi
+done
+exit 0

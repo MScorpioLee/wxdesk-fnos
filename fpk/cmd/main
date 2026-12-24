@@ -1,0 +1,69 @@
+#!/bin/bash
+# fnOS starts the fixed supervisor. The gateway and all app-data writes run
+# as the unprivileged package account, without Docker group membership.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+base=${TRIM_APPDEST-}
+var=${TRIM_PKGVAR-}
+share=${TRIM_DATA_SHARE_PATHS-}
+cmd=/var/apps/wxdesk/cmd
+fail() {
+    printf '%s\n' "$1" >&2
+    if [[ -n ${TRIM_TEMP_LOGFILE-} ]]; then printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"; fi
+    exit 1
+}
+[[ $base == /* && $var == /* && $var != / && $base != / ]] || fail '飞牛应用路径缺失。'
+socket="$base/app.sock"
+control="$var/gateway/control.sock"
+probe() {
+    [[ -S $socket ]] && curl -q -fsS --noproxy '*' --max-time 1 --unix-socket "$socket" \
+        http://localhost/healthz 2>/dev/null | grep -Fq '"mode":"native"'
+}
+case "${1-}" in
+    status) probe && exit 0; exit 3 ;;
+    _gateway)
+        (( EUID != 0 )) && [[ $(id -un) == docker-wxdesk ]] || exit 1
+        exec /var/apps/nodejs_v22/target/bin/node "$base/gateway/main.mjs" \
+            </dev/null >"$var/gateway/last-start.log" 2>&1 ;;
+    stop)
+        if [[ -S $control ]]; then
+            curl -q -fsS --noproxy '*' --max-time 3 --unix-socket "$control" \
+                -X POST -o /dev/null http://localhost/stop 2>/dev/null || {
+                probe && fail '工作台未响应停止请求。'
+            }
+        fi
+        # The supervisor releases its lock after stopping its own desktop.
+        if [[ -f $cmd/wxengine.py ]]; then
+            flock -w 58 "$cmd/wxengine.py" true || fail '微信还在退出，请稍后重试。'
+        fi
+        probe && fail '工作台尚未退出。'
+        exit 0 ;;
+    start) ;;
+    *) exit 1 ;;
+esac
+probe && exit 0
+(( EUID == 0 )) || fail '请确认飞牛已允许工作台的环境管理程序运行。'
+[[ -x /usr/bin/python3 && -x /usr/bin/setpriv ]] || fail '需要飞牛系统的 Python 3 和 setpriv。'
+[[ -x /var/apps/nodejs_v22/target/bin/node ]] || fail '请在应用中心安装并启用 Node.js 22。'
+[[ $share == /* && $share != / && $share != *:* && -d $share ]] || fail '请检查应用文件 wxdesk 共享目录。'
+[[ -d $var/gateway && -d $var/transport ]] || fail '请检查工作台应用数据目录。'
+for item in /var/apps/wxdesk "$cmd" "$cmd"/{main,wxengine.py,wximage.py,desktop.json,mounts.sh,weixin-start.sh}; do
+    [[ -e $item && ! -L $item && $(stat -c %u -- "$item") == 0 ]] || fail '环境管理文件缺失或权限异常。'
+    mode=$(stat -c %a -- "$item")
+    (( (8#$mode & 022) == 0 )) || fail '环境管理文件不能允许普通用户写入。'
+done
+(
+    trap '' HUP
+    cd / || exit 1
+    exec /usr/bin/python3 -I -S -B "$cmd/wxengine.py"
+) </dev/null >/dev/null 2>&1 &
+child=$!
+limit=$((SECONDS+12))
+while (( SECONDS < limit )); do
+    probe && exit 0
+    kill -0 "$child" 2>/dev/null || break
+    sleep 0.15
+done
+kill -TERM "$child" 2>/dev/null || :
+fail '工作台未就绪，请检查应用专用用户、转发端口及 gateway/last-start.log。'

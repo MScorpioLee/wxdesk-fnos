@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "wxdesk.Application": {
+      "title": "微信工作台",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/wxdesk",
+      "gatewaySocket": "app.sock",
+      "url": "/app/wxdesk/",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}
