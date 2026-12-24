@@ -103,8 +103,32 @@
     </header>
     <section class="storage-card" id="storage-setup" aria-labelledby="storage-title">
       <h1 id="storage-title">选择 NAS 存储位置</h1>
-      <p>请为当前微信选择或新建三个独立的父文件夹，彼此不能包含，也请勿与其他账号共用。保存后，工作台会在每个位置自动创建下方标明的子文件夹。</p>
+      <p id="storage-intro">为当前微信选择一个专用文件夹。保存后才会创建子目录，不会覆盖已有文件。</p>
       <form id="storage-form" autocomplete="off">
+        <div id="storage-modes" role="group" aria-label="存储方式">
+          <button id="storage-single" type="button" aria-pressed="true" aria-controls="storage-root">一个文件夹</button>
+          <button id="storage-separate" type="button" aria-pressed="false" aria-controls="storage-split">分别设置</button>
+        </div>
+        <div id="storage-root">
+          <div class="storage-row">
+            <div>
+              <h2>存储文件夹</h2>
+              <span>从已授权目录选择，或新建文件夹</span>
+              <bdi id="path-root" hidden></bdi>
+            </div>
+            <button id="pick-root" type="button" aria-label="选择或新建存储文件夹"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>选择或新建</button>
+            <select id="select-root" aria-label="选择已授权的存储文件夹" hidden></select>
+          </div>
+          <div class="storage-preview">
+            <strong>保存后自动分为三个子目录</strong>
+            <ul>
+              <li><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>微信工作台资料<small>聊天记录和登录信息</small></li>
+              <li><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>微信工作台收发<small>待发送和收件</small></li>
+              <li><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>微信工作台备份<small>仅预留，不自动备份</small></li>
+            </ul>
+          </div>
+        </div>
+        <div id="storage-split" hidden>
         <div class="storage-row">
           <div>
             <h2>微信资料</h2>
@@ -132,7 +156,8 @@
           <button id="pick-backup" type="button" aria-label="选择或新建备份文件夹"><svg class="icon" aria-hidden="true"><use href="#folder"/></svg>选择或新建</button>
           <select id="select-backup" aria-label="从已授权目录选择备份位置" hidden></select>
         </div>
-        <button type="button" id="storage-authorized" aria-expanded="false" aria-controls="select-profile select-exchange select-backup">从已授权目录选择</button>
+        </div>
+        <button type="button" id="storage-authorized" aria-controls="select-root select-profile select-exchange select-backup"><svg class="icon" aria-hidden="true"><use href="#refresh"/></svg>刷新已授权目录</button>
         <p id="storage-status" role="status"></p>
         <p id="storage-error" role="alert"></p>
         <button id="storage-save" type="submit" class="primary" disabled>保存并打开工作台</button>
@@ -295,7 +320,7 @@
       <p id="profiles-status" role="status"></p>
       <p id="profiles-error" role="alert"></p>
     </form>
-    <p class="profiles-note">新账号需要单独设置三个存储目录并扫码登录。每多开一个微信都会占用更多 NAS 内存，建议先试用 2 个账号。</p>
+    <p class="profiles-note">新账号需要单独选择存储文件夹并扫码登录。每多开一个微信都会占用更多 NAS 内存，建议先试用 2 个账号。</p>
   </dialog>
   <dialog id="lock-all-dialog" aria-labelledby="lock-all-title" aria-describedby="lock-all-note">
     <h2 id="lock-all-title">锁定全部会话？</h2>

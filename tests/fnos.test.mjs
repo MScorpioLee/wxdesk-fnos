@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createFnos } from '../fpk/app/gateway/fnos.mjs';
+import { createFnos, fnosMessage } from '../fpk/app/gateway/fnos.mjs';
 
 const list = 'trim.file.getSharedAccessibleFolders';
 const acl = 'trim.file.checkUserACL';
@@ -143,4 +143,25 @@ test('server failures, invalid responses, oversized bodies and socket errors rem
 test('timeout covers a stalled response after its headers arrive', { timeout: 6000 }, async t => {
   const { api } = await fixture(t, (msg, res) => res.write('{"code":0,'));
   await rejectsSafely(api.folders());
+});
+
+test('a platform failure never asks the user to reauthorize a folder or exposes a raw message', async t => {
+  let status = 200, code = 0;
+  const { api, socketPath } = await fixture(t, ({reqId}, res) => {
+    res.statusCode = status;
+    res.end(JSON.stringify({reqId, code, msg: 'upstream-secret', data: {paths:[]}}));
+  });
+  assert.equal(fnosMessage(new Error('upstream-secret')), undefined);
+  assert.deepEqual(await api.folders(), []);
+  const safe = pattern => error => pattern.test(fnosMessage(error)) && !error.message.includes('upstream-secret');
+  await assert.rejects(api.check(1000,[first]),safe(/可访问文件/));
+  await assert.rejects(createFnos({socketPath,token:''}).folders(),safe(/凭据/));
+  for (const [http, application, expected] of [
+    [401,200004,/凭据/], [403,200003,/授权服务/], [404,200005,/接口/],
+  ]) {
+    status = http; code = 0;
+    await assert.rejects(api.folders(), safe(expected));
+    status = 200; code = application;
+    await assert.rejects(api.folders(), safe(expected));
+  }
 });

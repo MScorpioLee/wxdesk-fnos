@@ -16,10 +16,12 @@ const prefix='/app/wxdesk/';
 const script=name=>fileURLToPath(new URL('../fpk/'+name,import.meta.url));
 const execute=promisify(execFile);
 const skip=!process.getuid?.()||!process.getgid?.();
-test('first install → authenticated selection → real Unix API calls → files → revocation',{skip,timeout:20000},async t=>{
+for(const single of [true,false])test((single?'one granted folder':'three folders')+
+  ' → authenticated selection → Unix API calls → files → revocation',{skip,timeout:20000},async t=>{
   const tmp=await realpath(await mkdtemp('/tmp/wx-new-'));
   const dir=join(tmp,'var'), target=join(tmp,'target'),share=join(tmp,'share');
-  const files={profile:join(tmp,'我的资料'),exchange:join(tmp,'文件 中转'),backup:join(tmp,'备份')};
+  const files=single?{root:join(tmp,'微信存储')}:
+    {profile:join(tmp,'我的资料'),exchange:join(tmp,'文件 中转'),backup:join(tmp,'备份')};
   const servers=[];
   t.after(async()=>{
     for(const s of servers.reverse()) if(s.listening)await new Promise(done=>s.close(done));
@@ -37,6 +39,7 @@ test('first install → authenticated selection → real Unix API calls → file
     let raw='';for await(const part of req)raw+=part;
     const {req:method,data,reqId}=JSON.parse(raw);
     methods.push(method);
+    if(single&&method==='trim.file.checkUserACL')assert.deepEqual(data.path,[files.root]);
     const result=method==='trim.file.getSharedAccessibleFolders'?{paths:[...granted]}:
       data.path.map(path=>({path,readable:true,writable:data.uid===1001}));
     res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({reqId,code:0,data:result}));
@@ -87,7 +90,7 @@ test('first install → authenticated selection → real Unix API calls → file
   assert.equal((await send('api/status',paired)).json().sessionCount,2);
   const name='由工作台上传.txt';
   assert.equal((await send('api/files/upload?name='+encodeURIComponent(name),{body:'ok',binary:true})).status,201);
-  assert.equal(await readFile(join(files.exchange,'微信工作台收发','待发送',name),'utf8'),'ok');
+  assert.equal(await readFile(join(files.root??files.exchange,'微信工作台收发','待发送',name),'utf8'),'ok');
   assert.equal((await send('api/files')).json().files.length,1);
   assert.equal((await send('api/files',paired)).json().files.length,1);
   const upload=(filename,text,viewer={})=>send('api/files/upload?name='+encodeURIComponent(filename),
@@ -99,7 +102,7 @@ test('first install → authenticated selection → real Unix API calls → file
   assert.deepEqual(listings[0].json(),listings[1].json());
   const ready=join(dir,'internal/mounts.ready');
   assert.ok((await stat(ready)).isFile());
-  granted.delete(files.profile);
+  granted.delete(files.root??files.profile);
   await storage.refresh();
   assert.equal((await send('api/status')).json().unlocked,false);
   assert.equal((await send('api/files')).status,401);

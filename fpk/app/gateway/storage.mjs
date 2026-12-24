@@ -7,13 +7,12 @@ import {
 import {join, normalize, isAbsolute} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createExchange} from './exchange.mjs';
-import {createFnos} from './fnos.mjs';
+import {createFnos,fnosMessage} from './fnos.mjs';
 
 const labels={profile:'微信工作台资料',exchange:'微信工作台收发',backup:'微信工作台备份'};
 const keys=Object.keys(labels);
-const invalid='请选择本机存储卷中的三个独立文件夹，不能包含彼此、应用目录或符号链接。';
+const invalid='请选择本机存储卷中的一个文件夹，或三个互不包含的独立文件夹。不能使用应用目录或符号链接。';
 const unavailable='所选目录已变动、权限不足或存储卷不可用。请恢复目录和读写授权后重试。';
-const missing='请先在飞牛应用设置中为工作台授权三个文件夹的读写权限。';
 const big={bigint:true};
 const stat=p=>lstatSync(p,{...big,throwIfNoEntry:false});
 const identity=s=>String(s.dev)+':'+String(s.ino);
@@ -89,9 +88,16 @@ function provision(parents,initial,commit){
     return p;
   }
   try{
-    const roots=Object.fromEntries(keys.map(k=>[k,pin(parents[k])]));
-    for(const k of keys)ensure(initial[k]===roots[k].id);
-    ensure(new Set(Object.values(roots).map(p=>p.id)).size===3,invalid);
+    // Pin the single authorized parent once. In the three-folder layout,
+    // distinct paths must still resolve to three distinct directories.
+    const pinned=new Map();
+    for(const [path,before] of initial){
+      const root=pin(path);
+      ensure(root.id===before);
+      pinned.set(path,root);
+    }
+    ensure(new Set([...pinned.values()].map(p=>p.id)).size===pinned.size,invalid);
+    const roots=Object.fromEntries(keys.map(k=>[k,pinned.get(parents[k])]));
     for(const k of keys) ensure(!stat(join(roots[k].anchor,labels[k])),
       '选择的位置已经有「'+labels[k]+'」。工作台不会覆盖原资料，请选择新的位置。');
     const children=Object.fromEntries(keys.map(k=>[k,child(roots[k],labels[k])]));
@@ -134,22 +140,26 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
       normalize(p)===p&&Buffer.byteLength(p)<=1024&&!/[\\\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(p)&&
       isLocal(p)&&![dir,target,share].filter(Boolean).some(x=>overlaps(x,p));
   }
-  function selection(value){
-    ensure(value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===3,invalid);
-    const paths=keys.map(k=>value[k]);
+  function selection(parents,single){
+    ensure(parents&&typeof parents==='object'&&!Array.isArray(parents)&&
+      Object.keys(parents).length===keys.length&&keys.every(k=>Object.hasOwn(parents,k)),invalid);
+    if(single)ensure(keys.every(k=>parents[k]===parents.profile),invalid);
+    const paths=single?[parents.profile]:keys.map(k=>parents[k]);
     ensure(paths.every(safe)&&paths.every((p,i)=>!paths.slice(i+1).some(q=>overlaps(p,q))),invalid);
-    ensure(!paths.some(conflicts),'这些文件夹已由其他微信使用，请为本账号选择独立的三个位置。');
+    ensure(!paths.some(conflicts),'所选位置已由其他微信使用，请为本账号选择独立的文件夹。');
     return paths;
   }
   async function check(uid,paths){
-    try {await fnos.check(uid,paths)}catch{throw new Problem('未获飞牛读写授权或授权已失效。请在应用设置中确认三个文件夹的读写授权。')}
+    try {await fnos.check(uid,paths)}
+    catch(e){throw new Problem(fnosMessage(e)||'未获飞牛读写授权或授权已失效。请在应用设置中确认所选文件夹的读写授权。')}
   }
   function saved(){
     const s=stat(file);
     if(!s)return null;
     ensure(s.isFile()&&own(s)&&!(s.mode&0o077n)&&s.nlink===1n&&s.size<32768n);
     const data=JSON.parse(readFileSync(file,'utf8'));
-    ensure(data.version===1 && data.uid===owner&&data.ids);
+    ensure(data.version===1 && data.uid===owner&&data.ids&&
+      (data.layout===undefined||data.layout==='single'));
     return data;
   }
   function verify(data){
@@ -211,7 +221,7 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
     try{
       const data=saved();
       if(data){
-        const paths=selection(data.parents);
+        const paths=selection(data.parents,data.layout==='single');
         await check(owner,paths);
         if(enabled)activate(verify(data));
       }else if(configured&&enabled){
@@ -239,16 +249,22 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
   }
   async function configure(uid,data,stillValid){
     ensure(enabled&&!configured&&!busy,'目录已设定或正在保存，请刷新工作台。');
-    const paths=selection(data);
+    ensure(data&&typeof data==='object'&&!Array.isArray(data),invalid);
+    const single=Object.hasOwn(data,'root');
+    if(single)ensure(Object.keys(data).length===1,invalid);
+    // Snapshot the request before awaiting ACLs. Keep the existing parents
+    // shape for mount verification and cross-account reservations on reboot.
+    const parents=single?Object.fromEntries(keys.map(k=>[k,data.root])):{...data};
+    const paths=selection(parents,single);
     busy=true;
     try{
-      const initial=Object.fromEntries(keys.map(k=>[k,identity(canonical(data[k]))]));
+      const initial=new Map(paths.map(p=>[p,identity(canonical(p))]));
       await check(uid,paths);
       ensure(stillValid()&&enabled,'工作台已锁定，请重新解锁。');
       ensure(!stat(file),'目录已经保存，请刷新。');
-      selection(data); // Recheck cross-account reservations after the async ACL check.
-      const destination=provision(data,initial,ids=>{
-        const record={version:1,uid,parents:data,ids};
+      selection(parents,single); // Recheck reservations after the async ACL check.
+      const destination=provision(parents,initial,ids=>{
+        const record={version:1,uid,parents,ids,...(single?{layout:'single'}:{})};
         const locations=verify(record);
         writeAtomic(file,JSON.stringify(record));
         reserved(paths);
@@ -271,7 +287,7 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
     async folders(){
       if(configured)return {configured:true,folders:[]};
       try{return {configured:false,folders:(await fnos.folders()).filter(p=>safe(p)&&!conflicts(p))}}
-      catch{throw new Problem(missing)}
+      catch(e){throw new Problem(fnosMessage(e)||'读取授权目录失败，请检查工作台运行状态并刷新。')}
     },
   };
 }

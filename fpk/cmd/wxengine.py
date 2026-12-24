@@ -1,5 +1,6 @@
 """fnOS-only supervisor. No public listener and no generic Docker control API."""
 import fcntl
+import grp
 import http.client
 import json
 import os
@@ -464,6 +465,17 @@ def supervise(conn, child, var, share, uid, connect=LocalEngine):
                 child.terminate()
 
 
+def gateway_groups(user):
+    """Keep only the existing fnOS file-API grant, never inherited root groups."""
+    try:
+        gid = grp.getgrnam('TrimApiUsers').gr_gid
+    except KeyError:
+        return '--clear-groups'
+    if gid > 0 and gid != user.pw_gid and gid in os.getgrouplist(user.pw_name, user.pw_gid):
+        return '--groups=' + str(gid)
+    return '--clear-groups'
+
+
 def main():
     os.umask(0o077)
     user = pwd.getpwnam('docker-wxdesk')
@@ -484,7 +496,7 @@ def main():
                'WXDESK_DIR':str(var),'WXDESK_TARGET':str(target),'WXDESK_SHARE':str(share),
                'WXDESK_ENGINE_FD':str(side.fileno()),'TRIM_API_TOKEN':os.environ.pop('TRIM_API_TOKEN','')}
         child = subprocess.Popen(['/usr/bin/setpriv','--reuid='+str(user.pw_uid),
-                                  '--regid='+str(user.pw_gid),'--clear-groups','--no-new-privs',
+                                  '--regid='+str(user.pw_gid),gateway_groups(user),'--no-new-privs',
                                   '/bin/bash',str(CMD / 'main'),'_gateway'],
                                  pass_fds=(side.fileno(),),env=env,cwd='/')
         side.close()

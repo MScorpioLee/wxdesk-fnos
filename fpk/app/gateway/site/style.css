@@ -140,7 +140,20 @@ input:focus { border-color:var(--accent); box-shadow:0 0 0 3px #018a6d1a }
 .storage-card h1 { font-size:24px }
 .storage-card p { margin-top:10px; color:var(--muted); overflow-wrap:anywhere }
 .storage-card p:empty { display:none }
-#storage-form { margin-top:20px; border-top:1px solid var(--line) }
+#storage-form { margin-top:17px }
+#storage-modes { display:flex; padding:4px; border-radius:11px; background:#f0f5f4 }
+#storage-modes button { flex:1; min-height:34px; font-size:14px; color:var(--muted) }
+#storage-modes [aria-pressed=true] { background:white; color:var(--accent); box-shadow:0 1px 4px #183e371a }
+#storage-root .storage-row { border-bottom:none }
+.storage-preview { background:#f6f9f8; border-radius:10px; padding:12px 15px; font-size:13px }
+.storage-preview ul { display:grid; gap:6px; list-style:none; padding:0; margin:8px 0 0 }
+.storage-preview li { display:grid; grid-template-columns:17px auto 1fr; align-items:center; gap:8px }
+.storage-preview svg,#storage-authorized svg { width:16px; height:16px; color:var(--accent) }
+.storage-preview small { color:var(--muted); text-align:right; font-size:12px }
+@media (max-width:355px) {
+  .storage-preview li { grid-template-columns:17px auto; row-gap:1px }
+  .storage-preview small { grid-column:2; text-align:left }
+}
 .storage-row {
   display:grid;
   grid-template-columns:minmax(0,1fr) auto;

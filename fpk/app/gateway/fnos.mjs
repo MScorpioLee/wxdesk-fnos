@@ -5,7 +5,19 @@ import { isAbsolute } from 'node:path/posix';
 const platformSocket = '/var/run/trim_open_gateway_apiscope.socket';
 const maxResponse = 1024 * 1024;
 const unavailable = '无法确认飞牛文件授权，请检查系统版本、应用权限和服务状态。';
-const denied = '所选目录未获授权，或绑定用户没有读写权限。请重新检查共享授权。';
+const denied = '所选文件夹未获读写授权。请在工作台设置的「可访问文件」中确认权限，再刷新目录。';
+const credentials = '飞牛应用授权凭据无效。请在应用中心重新启动工作台后再试。';
+const service = '工作台无法访问飞牛的授权服务。请检查工作台版本和应用权限后重新启动。';
+const unsupported = '当前飞牛系统未提供所需的目录授权接口，请检查系统版本。';
+class FnosError extends Error {}
+// Only our fixed messages may cross the boundary into the storage setup UI.
+export const fnosMessage = error => error instanceof FnosError ? error.message : undefined;
+function serviceError(code) {
+  if (code === 401 || code === 200004) return new FnosError(credentials);
+  if (code === 403 || code === 200003) return new FnosError(service);
+  if (code === 404 || code === 200005) return new FnosError(unsupported);
+  return new FnosError(unavailable);
+}
 
 function pathList(value) {
   return Array.isArray(value) && value.every(path =>
@@ -20,8 +32,8 @@ export function createFnos({ token, socketPath = platformSocket } = {}) {
     try {
       const key = token === undefined ? process.env.TRIM_API_TOKEN :
         typeof token === 'function' ? token() : token;
-      if (typeof key !== 'string' || !/^\S+$/.test(key) ||
-          typeof socketPath !== 'string' || !isAbsolute(socketPath) || socketPath.includes('\0')) {
+      if (typeof key !== 'string' || !/^\S+$/.test(key)) throw new FnosError(credentials);
+      if (typeof socketPath !== 'string' || !isAbsolute(socketPath) || socketPath.includes('\0')) {
         throw Error();
       }
       const reqId = randomUUID();
@@ -40,7 +52,7 @@ export function createFnos({ token, socketPath = platformSocket } = {}) {
       });
       if (res.statusCode !== 200 || Number(res.headers['content-length']) > maxResponse) {
         res.destroy();
-        throw Error();
+        throw serviceError(res.statusCode);
       }
       const chunks = [];
       let total = 0;
@@ -51,36 +63,39 @@ export function createFnos({ token, socketPath = platformSocket } = {}) {
       }
       const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
       const result = JSON.parse(text);
-      if (result?.code !== 0 || (result.reqId !== undefined && result.reqId !== reqId)) throw Error();
+      if (result?.reqId !== undefined && result.reqId !== reqId) throw Error();
+      if (result?.code !== 0) throw serviceError(result?.code);
       return result.data;
-    } catch {
+    } catch (error) {
+      if (error instanceof FnosError) throw error;
+      if (['EACCES', 'EPERM'].includes(error?.code)) throw new FnosError(service);
       // Upstream messages and transport errors may include paths or secrets.
-      throw Error(unavailable);
+      throw new FnosError(unavailable);
     }
   }
 
   async function folders() {
     const data = await call('trim.file.getSharedAccessibleFolders', {});
-    if (!pathList(data?.paths)) throw Error(unavailable);
+    if (!pathList(data?.paths)) throw new FnosError(unavailable);
     return [...new Set(data.paths)];
   }
 
   async function check(uid, paths) {
     if (!['number', 'string'].includes(typeof uid) || !/^\d{1,10}$/.test(String(uid)) ||
-        Number(uid) >= 0xffffffff || !pathList(paths) || !paths.length) throw Error(denied);
+        Number(uid) >= 0xffffffff || !pathList(paths) || !paths.length) throw new FnosError(denied);
     // Snapshot the request, then re-read current grants. A listed parent or
     // sibling is insufficient. Do not normalize away a changed path.
     const pending = new Set(paths);
     const granted = new Set(await folders());
-    for (const path of pending) if (!granted.has(path)) throw Error(denied);
+    for (const path of pending) if (!granted.has(path)) throw new FnosError(denied);
     const rows = await call('trim.file.checkUserACL', { uid: Number(uid), path: [...pending] });
-    if (!Array.isArray(rows)) throw Error(unavailable);
+    if (!Array.isArray(rows)) throw new FnosError(unavailable);
     for (const row of rows) {
       if (row?.readable !== true || row.writable !== true || !pending.delete(row.path)) {
-        throw Error(denied);
+        throw new FnosError(denied);
       }
     }
-    if (pending.size) throw Error(denied);
+    if (pending.size) throw new FnosError(denied);
   }
 
   return { folders, check };

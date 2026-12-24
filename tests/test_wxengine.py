@@ -96,6 +96,26 @@ class FakeEngine:
         return connection
 
 
+class GatewayGroupTest(unittest.TestCase):
+    def test_preserves_only_existing_fnos_api_membership(self):
+        user = Mock(pw_name='docker-wxdesk', pw_gid=1500)
+        with patch.object(engine.grp, 'getgrnam', return_value=Mock(gr_gid=2500)) as lookup, \
+             patch.object(os, 'getgrouplist', return_value=[0, 1500, 2500, 3100]) as groups:
+            self.assertEqual(engine.gateway_groups(user), '--groups=2500')
+            lookup.assert_called_once_with('TrimApiUsers')
+            groups.assert_called_once_with('docker-wxdesk', 1500)
+
+    def test_never_grants_unassigned_or_privileged_groups(self):
+        user = Mock(pw_name='docker-wxdesk', pw_gid=1500)
+        with patch.object(engine.grp, 'getgrnam') as lookup, \
+             patch.object(os, 'getgrouplist', return_value=[0, 1500, 3100]):
+            for gid in (0, 1500, 2500):
+                lookup.return_value = Mock(gr_gid=gid)
+                self.assertEqual(engine.gateway_groups(user), '--clear-groups')
+            lookup.side_effect = KeyError()
+            self.assertEqual(engine.gateway_groups(user), '--clear-groups')
+
+
 class RuntimeTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
