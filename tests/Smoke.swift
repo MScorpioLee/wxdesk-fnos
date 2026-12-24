@@ -2,7 +2,7 @@
 import AppKit
 import WebKit
 
-@MainActor final class SmokeProbe {
+@MainActor final class SmokeProbe: NSObject {
     let root = URL(fileURLWithPath:CommandLine.arguments[1],isDirectory:true)
     var upload:URL { root.appendingPathComponent("测试上传.txt") }
     var destination:URL { root.appendingPathComponent("download.txt") }
@@ -23,8 +23,58 @@ import WebKit
         }
         fail(tag)
     }
+    private var miniaturized=false
+    private var restored=false
+    @objc private func windowChanged(_ note:Notification){
+        switch note.name {
+        case NSWindow.willCloseNotification: fail("the main window was closed instead of minimized")
+        case NSWindow.didMiniaturizeNotification: miniaturized=true
+        case NSWindow.didDeminiaturizeNotification: restored=true
+        default: break
+        }
+    }
+    private func minimizeAndReopen(_ app:DeskApp,commandW:Bool=false,waitForMediaPause:Bool=false) async {
+        guard let window=app.window,let content=window.contentView else {fail("missing window")}
+        let web=app.web
+        let tag=(web == nil ? "entry" : "desktop") + (commandW ? " Command-W action" : " close button")
+        let center=NotificationCenter.default
+        miniaturized=false
+        restored=false
+        for name in [NSWindow.willCloseNotification,NSWindow.didMiniaturizeNotification,NSWindow.didDeminiaturizeNotification] {
+            center.addObserver(self,selector:#selector(windowChanged(_:)),name:name,object:window)
+        }
+        defer {center.removeObserver(self,name:nil,object:window)}
+        guard window.isVisible,!window.isMiniaturized else {fail(tag+" initial state")}
+        if commandW {
+            // Dispatch the actual menu action only to this fixture. The test app
+            // deliberately stays in the background and never posts system keys.
+            guard let item=NSApp.windowsMenu?.items.first(where:{$0.keyEquivalent=="w"}),
+                  item.keyEquivalentModifierMask == .command,
+                  let action=item.action,action == #selector(NSWindow.performClose(_:)),
+                  NSApp.sendAction(action,to:window,from:item) else {fail("Command-W binding")}
+        } else {
+            guard let button=window.standardWindowButton(.closeButton),button.isEnabled,!button.isHidden
+            else {fail(tag+" unavailable")}
+            button.performClick(nil)
+        }
+        func sameWindow()->Bool {
+            !app.quitting && app.window===window && window.contentView===content && app.web===web
+        }
+        await wait(tag+" minimizes without closing"){
+            self.miniaturized && window.isMiniaturized && !window.styleMask.contains(.fullScreen) && sameWindow()
+        }
+        if waitForMediaPause {
+            // Cross the gateway's 30-second background timeout before reopening.
+            try? await Task.sleep(nanoseconds:36_000_000_000)
+            guard window.isMiniaturized && sameWindow() else{fail("background state")}
+        }
+        _=app.applicationShouldHandleReopen(NSApp,hasVisibleWindows:false)
+        await wait(tag+" Dock reopen restores the same window"){
+            self.restored && !window.isMiniaturized && window.isVisible && sameWindow()
+        }
+    }
     func run(_ app:DeskApp) async {
-        try? await Task.sleep(nanoseconds:280_000_000)
+        await wait("entry window visible"){app.window.isVisible && app.window.contentView===app.login}
         capture(app.login,"entry.png")
         guard let bytes=try? Data(contentsOf:root.appendingPathComponent("config.json")),
               let config=(try? JSONSerialization.jsonObject(with:bytes)) as? [String:String],
@@ -34,6 +84,9 @@ import WebKit
         guard app.login.address.stringValue == (try? Endpoint(url))?.origin,
               app.login.code.stringValue.isEmpty,app.web==nil else {fail("server prefill")}
         print("OK validated -server address without credentials or auto-login")
+        await minimizeAndReopen(app)
+        guard app.login.address.stringValue == (try? Endpoint(url))?.origin,
+              app.login.code.stringValue.isEmpty,app.joining==nil else {fail("restored login state")}
         func address(_ value:String) {
             app.login.address.stringValue=value
             app.login.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:app.login.address))
@@ -102,6 +155,19 @@ import WebKit
               return settings?.length === 1 && settings[0].settings.video_lossless_still === true;
             })()
             """)
+        }
+        for commandW in [false,true] {
+            await minimizeAndReopen(app,commandW:commandW)
+            let result=try? await view.callAsyncJavaScript("""
+                const response=await fetch('/app/wxdesk/api/status',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+                const status=await response.json();
+                const frame=document.querySelector('#workspace:not([hidden]) #screen iframe');
+                return response.ok && status.unlocked && status.ready && status.sessionCount===2 &&
+                    !!window.probeFrameDocument && frame?.contentDocument===window.probeFrameDocument &&
+                    !!frame.contentDocument.getElementById('mock-screen');
+                """,contentWorld:.page)
+            guard result as? Bool == true else {fail("lost session or reloaded stream on Dock reopen")}
+            print("OK same authenticated session and original stream document after Dock reopen")
         }
         for size in [NSSize(width:720,height:470), NSSize(width:920,height:640)] {
             app.window.setContentSize(size)
@@ -279,6 +345,20 @@ import WebKit
             guard let direct=app.web,smooth.state == .on,sharp.state == .off else{return false}
             let check="document.querySelector('#screen iframe').contentWindow.received.filter(e => e.type === 'settings').length === 2"
             return (try? await direct.evaluateJavaScript(check)) as? Bool == true
+        }
+        // Opt in because this test switches Spaces and waits for the idle timeout.
+        if ProcessInfo.processInfo.environment["WXDESK_WINDOW_TEST"]=="1" {
+            guard let direct=app.web else{fail("missing desktop before long minimize")}
+            await minimizeAndReopen(app,waitForMediaPause:true)
+            await wait("desktop restored after 36 seconds in Dock"){
+                let check="Boolean(document.querySelector('#workspace:not([hidden]) #screen iframe')?.contentDocument?.getElementById('mock-screen'))"
+                guard app.web===direct else {return false}
+                return (try? await direct.evaluateJavaScript(check)) as? Bool == true
+            }
+            app.window.toggleFullScreen(nil)
+            await wait("full screen ready"){full.title=="退出全屏" && app.window.styleMask.contains(.fullScreen)}
+            await minimizeAndReopen(app,commandW:true)
+            await minimizeAndReopen(app)
         }
         app.disconnect()
         guard app.login.code.stringValue.isEmpty && !app.login.usesPassword else {fail("password reset")}

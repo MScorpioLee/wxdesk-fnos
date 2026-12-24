@@ -27,6 +27,8 @@ import Network
     private var modeItems:[DisplayMode:NSMenuItem]=[:]
     private var fullScreenItem:NSMenuItem!
     private var pendingEntry:(()->Void)?
+    private var changingFullScreen=false
+    private var minimizeRequested=false
     #if WXDESK_SMOKE
     let probe=SmokeProbe()
     #endif
@@ -120,14 +122,62 @@ import Network
         web != nil && pendingEntry == nil
     }
     @objc private func toggleScreen(){
-        if web != nil && pendingEntry == nil {window.toggleFullScreen(nil)}
+        if web != nil && pendingEntry == nil && !changingFullScreen {window.toggleFullScreen(nil)}
     }
-    func windowDidEnterFullScreen(_ notification:Notification){fullScreenItem.title="退出全屏"}
+    // The red button and Command-W both use performClose. Keep this window,
+    // including its in-memory session and transfers, alive in the Dock.
+    func windowShouldClose(_ sender:NSWindow)->Bool {
+        guard sender === window,!quitting else{return true}
+        guard !minimizeRequested else{return false}
+        minimizeRequested=true
+        minimizeWhenReady()
+        return false
+    }
+    private func minimizeWhenReady(attempt:Int=0){
+        guard minimizeRequested,!changingFullScreen,!quitting else{return}
+        guard !window.isMiniaturized,window.attachedSheet==nil else{
+            minimizeRequested=false
+            return
+        }
+        if window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+            return
+        }
+        window.miniaturize(nil)
+        // AppKit can ignore a close just after restoring a full-screen window.
+        // Retry only if it hasn't started minimizing. A Dock reopen cancels this.
+        guard minimizeRequested else{return}
+        guard attempt<5 else{minimizeRequested=false;return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15){ [weak self] in
+            self?.minimizeWhenReady(attempt:attempt+1)
+        }
+    }
+    func windowWillMiniaturize(_ notification:Notification){minimizeRequested=false}
+    func windowWillEnterFullScreen(_ notification:Notification){changingFullScreen=true}
+    func windowWillExitFullScreen(_ notification:Notification){changingFullScreen=true}
+    func windowDidEnterFullScreen(_ notification:Notification){
+        changingFullScreen=false
+        fullScreenItem.title="退出全屏"
+        minimizeWhenReady()
+    }
     func windowDidExitFullScreen(_ notification:Notification){
+        changingFullScreen=false
         fullScreenItem.title="进入全屏"
         let entry=pendingEntry
         pendingEntry=nil
         entry?()
+        minimizeWhenReady()
+    }
+    func windowDidFailToEnterFullScreen(_ window:NSWindow){
+        changingFullScreen=false
+        minimizeWhenReady()
+    }
+    func windowDidFailToExitFullScreen(_ window:NSWindow){
+        changingFullScreen=false
+        if minimizeRequested {
+            minimizeRequested=false
+            NSApp.hide(nil)
+        }
     }
     private func reflectMode(_ current:DisplayMode?){
         for (mode,item) in modeItems {
@@ -372,6 +422,7 @@ import Network
     }
     @objc private func restoreChat(){click("restore-window")}
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
+        minimizeRequested=false
         if window.isMiniaturized {window.deminiaturize(nil)}
         window.makeKeyAndOrderFront(nil)
         return true
@@ -410,7 +461,7 @@ import Network
             await Pairing.lock(server,cookie:current)
         }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{true}
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{false}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
         stopRetry()
         renewal?.cancel()
