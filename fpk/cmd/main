@@ -48,7 +48,7 @@ probe && exit 0
 [[ -x /var/apps/nodejs_v22/target/bin/node ]] || fail '请在应用中心安装并启用 Node.js 22。'
 [[ $share == /* && $share != / && $share != *:* && -d $share ]] || fail '请检查应用文件 wxdesk 共享目录。'
 [[ -d $var/gateway && -d $var/transport ]] || fail '请检查工作台应用数据目录。'
-for item in /var/apps/wxdesk "$cmd" "$cmd"/{main,wxengine.py,wximage.py,wxclipboard.py,desktop.json,mounts.sh,weixin-start.sh}; do
+for item in /var/apps/wxdesk "$cmd" "$cmd"/{main,wxengine.py,wximage.py,wxclipboard.py,wxopen.py,desktop.json,mounts.sh,weixin-start.sh}; do
     [[ -e $item && ! -L $item && $(stat -c %u -- "$item") == 0 ]] || fail '环境管理文件缺失或权限异常。'
     mode=$(stat -c %a -- "$item")
     (( (8#$mode & 022) == 0 )) || fail '环境管理文件不能允许普通用户写入。'

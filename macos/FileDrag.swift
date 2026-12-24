@@ -16,6 +16,7 @@ struct DeskAttachment {
     let name:String
     let url:URL
     let fingerprint:String?
+    let openedID:String?
     init?(_ link:String, server:Endpoint) {
         guard let url=URL(string:link),server.permits(url),
               var parts=URLComponents(url:url,resolvingAgainstBaseURL:false),
@@ -25,16 +26,20 @@ struct DeskAttachment {
         guard let fields=parts.queryItems,fields.count==2,
               let box=fields.first(where:{$0.name=="box"})?.value,["inbox","outbox"].contains(box),
               let name=fields.first(where:{$0.name=="name"})?.value,MountedFolder.validName(name) else{return nil}
-        self.name=name;self.url=url;fingerprint=nil
+        self.name=name;self.url=url;fingerprint=nil;openedID=nil
     }
 
     // A remote clipboard URI is never an address to open. Keep only its
     // filename and a digest for comparison against the NAS's live selection.
-    init?(clipboardURI:String,server:Endpoint){
+    init?(clipboardURI:String,server:Endpoint,openedID:String?=nil){
         guard let parsed=MountedFolder.parse(clipboardURI) else{return nil}
+        if let openedID {
+            guard openedID.utf8.count==32,openedID.allSatisfy({"0123456789abcdef".contains($0)}) else{return nil}
+        }
+        self.openedID=openedID
         self.name=parsed.name
         let path=parsed.path
-        self.url=server.base.appendingPathComponent("api/clipboard/file")
+        self.url=server.base.appendingPathComponent(openedID == nil ? "api/clipboard/file" : "api/open/file")
         self.fingerprint=SHA256.hash(data:Data(path.utf8)).map{String(format:"%02x",$0)}.joined()
     }
 }
@@ -51,9 +56,9 @@ struct DeskAttachment {
             catch {completionHandler(error)}
         }
     }
-    func request() async throws -> (URLRequest,URLSessionConfiguration) {
-        guard let view,let server=view.server,view.isCurrent,
-              server.permits(file.url),let current=view.url,server.permits(current),
+    static func authenticated(_ url:URL,view:DeskWebView) async throws -> (URLRequest,URLSessionConfiguration) {
+        guard let server=view.server,view.isCurrent,
+              server.permits(url),let current=view.url,server.permits(current),
               current.path==server.base.path else {throw Notice("工作台已断开。")}
         let cookies=await view.configuration.websiteDataStore.httpCookieStore.allCookies()
         #if WXDESK_SMOKE
@@ -69,15 +74,21 @@ struct DeskAttachment {
         let cfg=URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies=false;cfg.httpCookieStorage=nil;cfg.urlCache=nil;cfg.urlCredentialStorage=nil
         if server.isLANHTTP {cfg.connectionProxyDictionary=[:]}
-        var req=URLRequest(url:file.url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:60)
+        var req=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:60)
         req.setValue(cookie.name+"="+cookie.value,forHTTPHeaderField:"Cookie")
         req.setValue(server.origin,forHTTPHeaderField:"Origin")
         req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        return (req,cfg)
+    }
+    func request() async throws -> (URLRequest,URLSessionConfiguration) {
+        guard let view else{throw Notice("工作台已断开。")}
+        var (req,cfg)=try await Self.authenticated(file.url,view:view)
         if let fingerprint=file.fingerprint {
             req.httpMethod="POST"
             req.setValue("1",forHTTPHeaderField:"X-Wxdesk")
             req.setValue("application/json",forHTTPHeaderField:"Content-Type")
-            req.httpBody=try JSONSerialization.data(withJSONObject:["fingerprint":fingerprint])
+            let body=file.openedID.map{["id":$0]} ?? ["fingerprint":fingerprint]
+            req.httpBody=try JSONSerialization.data(withJSONObject:body)
         }
         return (req,cfg)
     }
@@ -162,6 +173,7 @@ struct DeskAttachment {
     var copyingFiles=false
     let localPreview=LocalPreview()
     let mounted=MountedAccess()
+    lazy var drive=AttachmentDrive(view:self)
     private var areas=[DragArea]()
     #if WXDESK_SMOKE
     var visibleHandles:Int {areas.count}

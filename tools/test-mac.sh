@@ -15,6 +15,8 @@ xcrun swiftc "${flags[@]}" macos/ClipboardImage.swift tests/ClipboardImageTests.
 "$tmp/clipimages"
 xcrun swiftc "${flags[@]}" -D WXDESK_MOUNT_TEST macos/MountedAttachments.swift tests/MountedAttachmentTests.swift -o "$tmp/mounted"
 "$tmp/mounted"
+xcrun swiftc "${flags[@]}" -D WXDESK_MOUNT_TEST macos/Endpoint.swift macos/AutoMount.swift tests/AutoMountTests.swift -o "$tmp/automount"
+"$tmp/automount"
 mkdir -p "$tmp/Device.app/Contents/MacOS"
 cp macos/Info.plist "$tmp/Device.app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string local.wxdesk.devicefixture "$tmp/Device.app/Contents/Info.plist"

@@ -2,8 +2,8 @@ import AppKit
 import CryptoKit
 import WebKit
 
-// Security-scoped access comes only from a user selection or its read-only
-// bookmark. The Mac never stores a share password or auto-mounts a volume.
+// An existing, explicitly selected network directory can reconnect via its
+// read-only bookmark. The user owns that volume and we never unmount it.
 private final class MountLease: @unchecked Sendable {
     let folder: MountedFolder
     private let scoped: Bool
@@ -20,10 +20,10 @@ private final class MountLease: @unchecked Sendable {
     init(fixture: MountedFolder) { folder = fixture; scoped = false }
     #endif
     deinit { if scoped { folder.root.stopAccessingSecurityScopedResource() } }
-    static func restore(_ bookmark: Data) -> MountLease? {
+    static func restore(_ bookmark: Data, reconnect: Bool = false) -> MountLease? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: bookmark,
-            options: [.withSecurityScope, .withoutUI, .withoutMounting],
+            options: reconnect ? [.withSecurityScope, .withoutUI] : [.withSecurityScope, .withoutUI, .withoutMounting],
             relativeTo: nil, bookmarkDataIsStale: &stale), !stale else { return nil }
         return MountLease(url)
     }
@@ -41,6 +41,18 @@ private final class MountLease: @unchecked Sendable {
         return UserDefaults.standard.persistentDomain(forName:domain)?[key] as? Data
     }
     var configured: Bool { current != nil || bookmark != nil }
+    var connected: Bool { current != nil }
+    private var restoring = false
+    func restoreWhenConnected() {
+        guard !restoring,current==nil,let bookmark else{return}
+        let ticket=generation
+        restoring=true
+        Task {
+            let access = await Task.detached { MountLease.restore(bookmark,reconnect:true) }.value
+            restoring=false
+            if ticket==generation,current==nil {current=access}
+        }
+    }
     func configure(_ grant: DeviceGrant?) {
         if let grant {
             let id = Data((grant.origin+"|"+grant.id).utf8)

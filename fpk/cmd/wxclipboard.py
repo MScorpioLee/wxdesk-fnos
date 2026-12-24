@@ -125,6 +125,10 @@ def _selected_file(fingerprint):
     path = _selection()
     if not hmac.compare_digest(hashlib.sha256(path).hexdigest(), fingerprint):
         raise ValueError
+    return _attachment(path)
+
+
+def _attachment(path):
     # Decode strictly for validation only. Never normalize names or reopen
     # through an implicit filesystem encoding.
     if (not path.startswith(b'/config/xwechat_files/') or len(path) > 4095 or
@@ -153,7 +157,7 @@ def _selected_file(fingerprint):
         raise
 
 
-def _request(conn):
+def _headers(conn):
     deadline = time.monotonic() + 3
     data = bytearray()
     while b'\r\n\r\n' not in data:
@@ -165,8 +169,6 @@ def _request(conn):
     if not data.endswith(b'\r\n\r\n'):
         raise ValueError
     lines = bytes(data[:-4]).split(b'\r\n')
-    if lines[0] not in (b'GET /file HTTP/1.1', b'GET /file HTTP/1.0'):
-        raise ValueError
     headers = {}
     for line in lines[1:]:
         name, sep, value = line.partition(b':')
@@ -175,10 +177,17 @@ def _request(conn):
                 not re.fullmatch(rb'[\x20-\x7e\t]*', value)):
             raise ValueError
         headers[name] = value.strip()
-    token = headers.get(b'x-wxdesk-fingerprint', b'')
-    if (headers.get(b'host') != b'localhost' or not re.fullmatch(b'[0-9a-f]{64}', token) or
-            b'transfer-encoding' in headers or
+    if (headers.get(b'host') != b'localhost' or b'transfer-encoding' in headers or
             headers.get(b'content-length', b'0') != b'0'):
+        raise ValueError
+    return lines[0], headers
+
+
+def _request(conn):
+    line, headers = _headers(conn)
+    token = headers.get(b'x-wxdesk-fingerprint', b'')
+    if (line not in (b'GET /file HTTP/1.1', b'GET /file HTTP/1.0') or
+            not re.fullmatch(b'[0-9a-f]{64}', token)):
         raise ValueError
     return token.decode('ascii')
 

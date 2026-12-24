@@ -28,6 +28,8 @@ from wximage import ensure_image, ImageError
 NAME = 'wxdesk-weixin'
 LABEL = 'org.wxdesk.managed'
 PROFILE = 'org.wxdesk.profile'
+CLIPBOARD = 'org.wxdesk.clipboard'
+OPEN = 'org.wxdesk.open'
 PROBE_INTERVAL = 8
 USAGE_INTERVAL = 16
 PREFIX = '/v1.41/containers/'
@@ -98,31 +100,38 @@ class Owned:
     mounts: tuple
 
 
-def managed(connect, profile, mounts, key=None):
+def managed(connect, profile, mounts, key=None, *, allow_previous=False):
     """Check ownership against immutable bindings, even after the lease expires."""
     name = container_name(profile)
     info = call(connect, 'GET', (valid_id(key) if key else name) + '/json', ok=(200, 404), timeout=3)
     if not info:
         return None
     labels = info.get('Config', {}).get('Labels') or {}
-    # 0.2.4 had a single managed container and no profile label.
+    # Only exact previous layouts may be retired. Newly created and running
+    # desktops must always advertise both helpers and bind them read-only.
+    helpers = (labels.get(CLIPBOARD, ''), labels.get(OPEN, ''))
+    legacy = allow_previous and OPEN not in labels
+    pre_clipboard = legacy and CLIPBOARD not in labels
     if (info.get('Name') != '/' + name or labels.get(LABEL) != '1' or
-            labels.get(PROFILE, '1') != profile or (key and info.get('Id') != key)):
+            labels.get(PROFILE, '1' if pre_clipboard else None) != profile or
+            helpers != ('' if pre_clipboard else '1', '' if legacy else '1') or
+            (key and info.get('Id') != key)):
         raise ImageError('同名容器不属于当前微信账号，已停止操作。')
     # Inspect reports live mounts by Destination and RW. A not-yet-started
     # container can have only the original HostConfig mount declarations.
     actual = info.get('Mounts') or info.get('HostConfig', {}).get('Mounts') or []
     wanted = {dest: (str(path), ro) for path, dest, ro in mounts}
+    # 0.2.11 predates the open helper, 0.2.10 also predates clipboard.
+    if legacy:
+        wanted.pop('/opt/wxdesk-open.py')
+    if pre_clipboard:
+        wanted.pop('/opt/wxdesk-clipboard.py')
     for mount in actual:
         dest = mount.get('Destination', mount.get('Target'))
         readonly = not mount['RW'] if 'RW' in mount else mount.get('ReadOnly', False)
         if (mount.get('Type') != 'bind' or
                 wanted.pop(dest, None) != (mount.get('Source'), readonly)):
             raise ImageError('微信容器的挂载来源与当前账号不符，已停止操作。')
-    # Only the additional read-only helper may be absent on a 0.2.10 desktop
-    # being retired. Keep all profile, transport and credential checks intact.
-    if not labels.get('org.wxdesk.clipboard') and wanted.get('/opt/wxdesk-clipboard.py') == (str(CMD / 'wxclipboard.py'), True):
-        wanted.pop('/opt/wxdesk-clipboard.py')
     if wanted:
         raise ImageError('微信容器的挂载不完整，已停止操作。')
     valid_id(info.get('Id'))
@@ -133,9 +142,9 @@ def retire(connect, owner):
     # Recheck by full ID before either mutation. Never delete volumes, images
     # or foreign containers, including after a rename during shutdown.
     key = valid_id(owner.key)
-    if managed(connect, owner.profile, owner.mounts, key):
+    if managed(connect, owner.profile, owner.mounts, key, allow_previous=True):
         call(connect, 'POST', key + '/stop?t=40', ok=(204, 304, 404), timeout=44)
-        if managed(connect, owner.profile, owner.mounts, key):
+        if managed(connect, owner.profile, owner.mounts, key, allow_previous=True):
             call(connect, 'DELETE', key, ok=(204, 404), timeout=5)
 
 
@@ -229,6 +238,7 @@ def bindings(var, share, uid, profile):
     return ((CMD / 'weixin-start.sh', '/opt/wxdesk-start.sh', True),
             (CMD / 'mounts.sh', '/opt/wxdesk-mounts.sh', True),
             (CMD / 'wxclipboard.py', '/opt/wxdesk-clipboard.py', True),
+            (CMD / 'wxopen.py', '/opt/wxdesk-open.py', True),
             (root / 'internal', '/run-wxdesk', True),
             (root / 'transport', '/wxdesk-transport', False),
             (home, '/config', False), (box, '/exchange', False))
@@ -237,7 +247,7 @@ def bindings(var, share, uid, profile):
 def desktop(image, mounts, profile):
     binds = [{'Type': 'bind', 'Source': str(src), 'Target': dest, 'ReadOnly': ro}
              for src, dest, ro in mounts]
-    return {'Image': image, 'Labels': {LABEL: '1', PROFILE: profile, 'org.wxdesk.clipboard': '1'},
+    return {'Image': image, 'Labels': {LABEL: '1', PROFILE: profile, CLIPBOARD: '1', OPEN: '1'},
             'Entrypoint': ['/bin/bash', '/opt/wxdesk-start.sh'], 'Cmd': [],
             'Env': json.loads((CMD / 'desktop.json').read_text(encoding='utf8')),
             'HostConfig': {'Mounts': binds, 'Init': False, 'ShmSize': 1024**3,
@@ -250,7 +260,7 @@ def launch(connect, publish, stopping, var, share, uid, profile='1', image_for=N
     mounts = bindings(var, share, uid, profile)
     if reserve:
         reserve(profile, mounts)
-    previous = managed(connect, profile, mounts)
+    previous = managed(connect, profile, mounts, allow_previous=True)
     if image_for:
         image = image_for(publish, stopping) if source == 'auto' else image_for(publish, stopping, source)
     else:

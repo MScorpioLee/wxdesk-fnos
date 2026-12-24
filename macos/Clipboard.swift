@@ -62,6 +62,13 @@ import WebKit
     }
     override func sendEvent(_ event:NSEvent) {
         if let view=contentView as? DeskWebView,view.isCurrent,let bridge=view.clipboard {
+            if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .keyDown {
+                view.drive.cancelGesture()
+            }
+            if event.type == .leftMouseUp && event.modifierFlags.intersection([.control,.command,.option,.shift]).isEmpty,
+               view.bounds.contains(view.convert(event.locationInWindow,from:nil)),attachedSheet==nil,bridge.inChat {
+                view.drive.mouseUp()
+            }
             if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
                 bridge.contextClick()
                 if bridge.inChat,attachedSheet==nil {offerDownload(view,at:event.locationInWindow)}
@@ -84,6 +91,7 @@ import WebKit
     }
     override func resignKey(){
         hideDownload()
+        (contentView as? DeskWebView)?.drive.cancelGesture()
         (contentView as? DeskWebView)?.clipboard.cancel()
         super.resignKey()
     }
@@ -165,13 +173,19 @@ import WebKit
               view.isCurrent,view.clipboard===self,message.frameInfo.isMainFrame,
               let url=message.frameInfo.request.url,let server=view.server,server.permits(url),
               url.path==server.base.path,let info=message.body as? [String:Any] else{return}
+        if info["openClick"] as? Bool == true {
+            if validated(view),inChat {view.drive.click()}
+            return
+        }
         if info["locked"] as? Bool == true {
+            view.drive.stop()
             view.localPreview.close()
             cancel()
             return
         }
         if let focused=info["focus"] as? Bool {
             inChat=focused
+            if focused {view.drive.connect()}
             if !focused {cancel()}
             return
         }
@@ -467,6 +481,10 @@ import WebKit
           if(e.button===2 || (e.button===0 && e.ctrlKey)){right=performance.now()+20000;until=0}
           else if(e.button===0 && right>performance.now())want();
           else {right=until=0}
+        },true);
+        doc.addEventListener('pointerup',e=>{
+          if(e.isTrusted && e.button===0 && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey &&
+              valid() && active()) relay.postMessage({openClick:true});
         },true);
         doc.addEventListener('keydown',e=>{
           if(e.isTrusted && valid() && e.ctrlKey && e.code==='KeyC')want();

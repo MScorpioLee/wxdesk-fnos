@@ -27,15 +27,59 @@ for wrapper in /opt/weixin/RadiumWMPF/runtime/WeChatAppEx /usr/bin/chromium; do
   sed -i 's/ --no-sandbox / /g; s/ --test-type / /g; s/ --password-store=basic / /g' "$wrapper"
   if grep -q -- '--no-sandbox' "$wrapper"; then exit 1; fi
 done
-# A per-account local socket. No imported credentials or root privileges.
-(
-  while true; do
-    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/config LC_ALL=C.UTF-8 \
-      /usr/bin/setpriv --reuid="$PUID" --regid="$PGID" --clear-groups --no-new-privs \
-      /usr/bin/python3 -I -S -B /opt/wxdesk-clipboard.py || true
-    sleep 12
+# The image disables the generic open tools in init-selkies-config. Install
+# only our narrow entry point after that step, before the desktop starts.
+# This changes the ephemeral container layer, never the user's profile.
+rc=/etc/s6-overlay/s6-rc.d
+openbin=/opt/wxdesk-open-bin
+[[ -f $rc/init-selkies-config/up && -d $rc/init-video/dependencies.d ]] || exit 1
+[[ $HARDEN_DESKTOP == true && $DISABLE_OPEN_TOOLS == true ]] || exit 1
+mkdir -p "$openbin" "$rc/init-wxdesk-open/dependencies.d"
+cat > "$openbin/xdg-open" <<'ENTRY'
+#!/bin/sh
+exec /usr/bin/python3 -I -S -B /opt/wxdesk-open.py --open "$@"
+ENTRY
+chmod 0755 "$openbin/xdg-open"
+printf 'oneshot\n' > "$rc/init-wxdesk-open/type"
+printf '/usr/bin/install -m 0755 /opt/wxdesk-open-bin/xdg-open /usr/bin/xdg-open\n' > "$rc/init-wxdesk-open/up"
+: > "$rc/init-wxdesk-open/dependencies.d/init-selkies-config"
+: > "$rc/init-video/dependencies.d/init-wxdesk-open"
+: > "$rc/user/contents.d/init-wxdesk-open"
+
+# GIO may bypass xdg-open. Register only file MIME types and a single local
+# filename argument, without adding any scheme, directory or executable handler.
+types=(
+  application/pdf application/msword application/vnd.ms-excel application/vnd.ms-powerpoint
+  application/vnd.openxmlformats-officedocument.{wordprocessingml.document,spreadsheetml.sheet,presentationml.presentation}
+  application/vnd.oasis.opendocument.{text,spreadsheet,presentation} text/plain text/csv application/rtf
+  image/{png,jpeg,webp,gif,heic,heif,tiff,bmp} video/{mp4,x-m4v,quicktime,x-msvideo,x-matroska,webm}
+  audio/{mpeg,x-wav,wav,mp4,x-m4a,flac} application/{zip,vnd.rar,x-rar,x-7z-compressed,x-tar,gzip,x-bzip,x-xz}
+)
+{
+  printf '[Desktop Entry]\nType=Application\nName=WxDesk Attachment\nNoDisplay=true\nTerminal=false\n'
+  printf 'Exec=/opt/wxdesk-open-bin/xdg-open %%f\nMimeType='
+  printf '%s;' "${types[@]}"
+  printf '\n'
+} > /usr/share/applications/wxdesk-open.desktop
+{
+  for group in 'Default Applications' 'Added Associations'; do
+    printf '[%s]\n' "$group"
+    printf '%s=wxdesk-open.desktop;\n' "${types[@]}"
   done
-) </dev/null >/dev/null 2>&1 &
+} > "$openbin/mimeapps.list"
+export XDG_CONFIG_DIRS="$openbin:${XDG_CONFIG_DIRS:-/etc/xdg}"
+
+# Independent, per-account local sockets. No imported credentials or root privileges.
+for helper in /opt/wxdesk-clipboard.py /opt/wxdesk-open.py; do
+  (
+    while true; do
+      /usr/bin/env -i PATH=/usr/bin:/bin HOME=/config LC_ALL=C.UTF-8 \
+        /usr/bin/setpriv --reuid="$PUID" --regid="$PGID" --clear-groups --no-new-privs \
+        /usr/bin/python3 -I -S -B "$helper" || true
+      sleep 12
+    done
+  ) </dev/null >/dev/null 2>&1 &
+done
 # If the grant is revoked, stop the isolated init process gracefully.
 # This script runs only as PID 1 inside the app's private PID namespace.
 expected_profile=$profile_id

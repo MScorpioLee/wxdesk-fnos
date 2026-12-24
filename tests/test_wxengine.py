@@ -21,6 +21,8 @@ IMAGE = 'sha256:' + '1' * 64
 CONTAINER = '2' * 64
 CLIPBOARD_LABEL = 'org.wxdesk.clipboard'
 CLIPBOARD_TARGET = '/opt/wxdesk-clipboard.py'
+OPEN_LABEL = 'org.wxdesk.open'
+OPEN_TARGET = '/opt/wxdesk-open.py'
 
 
 class FakeEngine:
@@ -301,31 +303,44 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([m for m in host['Mounts'] if m['Target'] == CLIPBOARD_TARGET],
                          [dict(Type='bind', Source=str(engine.CMD / 'wxclipboard.py'),
                                Target=CLIPBOARD_TARGET, ReadOnly=True)])
+        self.assertIn('HARDEN_DESKTOP=true', spec['Env'])
+        self.assertIn('DISABLE_OPEN_TOOLS=true', spec['Env'])
+        self.assertEqual(spec['Labels'][OPEN_LABEL], '1')
+        self.assertEqual([m for m in host['Mounts'] if m['Target'] == OPEN_TARGET],
+                         [dict(Type='bind', Source=str(engine.CMD / 'wxopen.py'),
+                               Target=OPEN_TARGET, ReadOnly=True)])
         self.assertEqual({m['Target'] for m in host['Mounts'] if not m['ReadOnly']},
                          {'/wxdesk-transport','/config','/exchange'})
         engine.retire(self.api.connect,key)
         self.assertEqual([m for m,_,_ in self.api.history[-4:]],['GET','POST','GET','DELETE'])
 
-    def old_desktop(self, profile='1', running=True):
-        # 0.2.10 has the profile label but neither the clipboard label nor its bind.
+    def old_desktop(self, profile='1', running=True, clipboard=False):
+        # Only 0.2.11 contains the clipboard helper. Neither old release has open.
         name = engine.container_name(profile)
         mounts = engine.bindings(self.var, self.share, self.uid, profile)
-        spec = engine.desktop(IMAGE, [m for m in mounts if m[1] != CLIPBOARD_TARGET], profile)
-        del spec['Labels'][CLIPBOARD_LABEL]
+        exclude = {OPEN_TARGET} if clipboard else {OPEN_TARGET, CLIPBOARD_TARGET}
+        spec = engine.desktop(IMAGE, [m for m in mounts if m[1] not in exclude], profile)
+        del spec['Labels'][OPEN_LABEL]
+        if not clipboard:
+            del spec['Labels'][CLIPBOARD_LABEL]
         old = engine.call(self.api.connect, 'POST', 'create?name=' + name, spec, ok=(201,))
         if running:
             engine.call(self.api.connect, 'POST', old['Id'] + '/start', ok=(204,))
         self.api.history.clear()
         return self.api.containers[name]
 
-    def test_upgrade_0210_retires_only_matching_desktop_and_preserves_data_mounts(self):
+    def test_upgrade_0210_and_0211_retires_only_matching_desktop_and_preserves_data_mounts(self):
         self.extra('2')
         with patch.object(engine, 'allowed_volume', return_value=True):
-            for profile, running in (('1', True), ('2', False)):
-                with self.subTest(profile=profile, running=running):
+            for profile, running, clipboard in (('1', True, False), ('2', False, False),
+                                                ('1', False, True), ('2', True, True)):
+                with self.subTest(profile=profile, running=running, clipboard=clipboard):
                     # A never-started container has only HostConfig.Mounts.
-                    old = self.old_desktop(profile, running)
+                    old = self.old_desktop(profile, running, clipboard)
                     name = engine.container_name(profile)
+                    mounts = engine.bindings(self.var, self.share, self.uid, profile)
+                    with self.assertRaises(engine.ImageError):
+                        engine.managed(self.api.connect, profile, mounts, old['Id'])
                     owner = engine.launch(self.api.connect, Mock(), lambda: False,
                                           self.var, self.share, self.uid, profile)
                     self.assertNotEqual(owner.key, old['Id'])
@@ -338,11 +353,29 @@ class RuntimeTest(unittest.TestCase):
                     current = self.api.containers[name]
                     self.assertTrue(current['State']['Running'])
                     self.assertEqual(current['Config']['Labels'][CLIPBOARD_LABEL], '1')
+                    self.assertEqual(current['Config']['Labels'][OPEN_LABEL], '1')
+                    added = {OPEN_TARGET} if clipboard else {OPEN_TARGET, CLIPBOARD_TARGET}
                     self.assertEqual([m for m in current['HostConfig']['Mounts']
-                                      if m['Target'] != CLIPBOARD_TARGET], old['HostConfig']['Mounts'])
+                                      if m['Target'] not in added], old['HostConfig']['Mounts'])
                     helper = [m for m in current['Mounts'] if m['Destination'] == CLIPBOARD_TARGET]
                     self.assertEqual(helper, [dict(Type='bind', Source=str(engine.CMD / 'wxclipboard.py'),
                                                    Destination=CLIPBOARD_TARGET, RW=False)])
+                    engine.retire(self.api.connect, owner)
+
+    def test_inconsistent_open_and_clipboard_labels_never_allow_retirement(self):
+        old = self.old_desktop(clipboard=True)
+        labels = old['Config']['Labels']
+        # Missing the new helper while claiming to include it, missing the label
+        # of an actual bind, or an unsupported schema version are all refused.
+        for changes in ({OPEN_LABEL: '1'}, {OPEN_LABEL: ''}, {CLIPBOARD_LABEL: '0'},
+                        {CLIPBOARD_LABEL: '1', OPEN_LABEL: '2'}, {}):
+            with self.subTest(changes=changes), patch.dict(labels, changes):
+                if not changes:
+                    del labels[CLIPBOARD_LABEL]
+                with self.assertRaises(engine.ImageError):
+                    engine.launch(self.api.connect, Mock(), lambda: False, self.var, self.share, self.uid)
+        self.assertTrue(old['State']['Running'])
+        self.assertTrue(all(method == 'GET' for method, _, _ in self.api.history))
 
     def test_legacy_exception_never_allows_another_missing_mount(self):
         old = self.old_desktop()
@@ -406,6 +439,8 @@ class RuntimeTest(unittest.TestCase):
             (mounts['/opt/wxdesk-mounts.sh'], 'RW', True),
             (mounts[CLIPBOARD_TARGET], 'Source', '/other/wxclipboard.py'),
             (mounts[CLIPBOARD_TARGET], 'RW', True),
+            (mounts[OPEN_TARGET], 'Source', '/other/wxopen.py'),
+            (mounts[OPEN_TARGET], 'RW', True),
         ):
             with self.subTest(field=field), patch.dict(item, {field: value}):
                 self.api.history.clear()
@@ -420,7 +455,9 @@ class RuntimeTest(unittest.TestCase):
         # The original 0.2.4 primary instance had neither profile nor helper.
         del info['Config']['Labels'][engine.PROFILE]
         del info['Config']['Labels'][CLIPBOARD_LABEL]
+        del info['Config']['Labels'][OPEN_LABEL]
         info['Mounts'].remove(mounts[CLIPBOARD_TARGET])
+        info['Mounts'].remove(mounts[OPEN_TARGET])
         engine.retire(self.api.connect, owner)
         self.assertFalse(self.api.containers)
 

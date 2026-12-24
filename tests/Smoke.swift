@@ -511,6 +511,11 @@ import WebKit
             return image.pixelsWide==796 && image.pixelsHigh==1052 && raw.starts(with:[137,80,78,71])
         }
         guard let window=app.window as? ChatWindow else{fail("native window")}
+        window.makeKeyAndOrderFront(nil)
+        if ProcessInfo.processInfo.environment["WXDESK_VISIBLE_TEST"]=="1" {
+            NSApp.activate(ignoringOtherApps:true)
+            await wait("test window receives native events"){window.isKeyWindow && NSApp.isActive}
+        }
         func requestDownload(_ action:String="下载到本机…"){
             clip.contextClick()
             window.offerDownload(desktop,at:NSPoint(x:350,y:310))
@@ -518,6 +523,9 @@ import WebKit
                   let parent=desktop.superview,desktop.hitTest(parent.convert(NSPoint(x:button.frame.midX,y:button.frame.midY),from:desktop))===button
             else{fail("right click button")}
             button.performClick(nil)
+            tapRemote()
+        }
+        func tapRemote(){
             // Deliver only to the synthetic app window, never via system input.
             // A WebKit pointerdown must open the receive window without any
             // programmatic copy shortcut or injected click in the iframe.
@@ -567,6 +575,34 @@ import WebKit
         guard await js("testFrame.sent.length===0") else{fail("local menu sent an unsolicited remote command")}
         print("OK preview cleanup on close, trusted click without simulated remote commands")
         await testMountedClipboard(desktop)
+        window.makeKeyAndOrderFront(nil)
+        let boardBeforeOpen=clip.board.changeCount
+        let rootURL=self.root.appendingPathComponent("mounted-dav",isDirectory:true)
+        let sample=rootURL.appendingPathComponent(String(repeating:"b",count:32)+".txt")
+        let content=Data("wxdesk-chat-file".utf8)
+        try? FileManager.default.createDirectory(at:rootURL,withIntermediateDirectories:true)
+        try? content.write(to:sample)
+        for suffix in ["command","pdf","app"] {
+            let item=AttachmentEvent(id:String(repeating:"a",count:32),
+                uri:"file:///config/xwechat_files/wxid_fixture/msg/file/2026-12/sample."+suffix,size:Int64(content.count),at:1)
+            guard !item.accepts(content) else{fail("unsafe file type")}
+        }
+        desktop.drive.cancelGesture()
+        desktop.drive.click()
+        guard desktop.drive.testOpened==nil else{fail("unexpected launch without mouse")}
+        for mode in ["fallback","mounted"] {
+            if mode=="mounted" {desktop.drive.testRoot=rootURL}
+            _=await js("window.armed=false;fetch('/app/wxdesk/mock-open?"+mode+"',{method:'POST'}).then(r=>window.armed=r.ok);true")
+            await wait("ready for native click "+mode){await js("window.armed===true")}
+            tapRemote()
+            await wait("trusted chat click opens "+mode+" attachment without clipboard"){
+                guard let url=desktop.drive.testOpened,clip.board.changeCount==boardBeforeOpen,
+                      (try? Data(contentsOf:url))==content else{return false}
+                if mode=="mounted" {return url.path==sample.path}
+                let attrs=try? FileManager.default.attributesOfItem(atPath:url.path)
+                return url.lastPathComponent=="sample.txt" && (attrs?[.posixPermissions] as? NSNumber)?.intValue==0o400
+            }
+        }
         app.click("lock")
         await wait("server lock"){await js("Boolean(document.querySelector('#gate:not([hidden]) #code-field:not([hidden])'))")}
         app.disconnect()

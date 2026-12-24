@@ -96,6 +96,7 @@ import Network
         recover.target=self
         let copyRemote=work.addItem(withTitle:"取回微信剪贴板内容",action:#selector(pullClipboard),keyEquivalent:"C")
         copyRemote.target=self
+        work.addItem(withTitle:"附件盘 · 自动连接",action:#selector(reconnectDrive),keyEquivalent:"").target=self
         work.addItem(withTitle:"选择已挂载的附件目录…",action:#selector(selectMountedFolder),keyEquivalent:"").target=self
         work.addItem(withTitle:"取消附件目录关联",action:#selector(forgetMountedFolder),keyEquivalent:"").target=self
         let shot=work.addItem(withTitle:"截取微信画面",action:#selector(captureChat),keyEquivalent:"a")
@@ -122,10 +123,18 @@ import Network
         NSApp.windowsMenu=win;NSApp.mainMenu=bar
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
+        if menuItem.action == #selector(reconnectDrive) {
+            let drive=(web as? DeskWebView)?.drive
+            menuItem.title=drive?.menuTitle ?? "附件盘 · 未连接"
+            return drive != nil
+        }
         if menuItem.action == #selector(forgetMountedFolder) {
             return (web as? DeskWebView)?.mounted.configured == true
         }
         return web != nil && pendingEntry == nil
+    }
+    @objc private func reconnectDrive(){
+        (web as? DeskWebView)?.drive.retry()
     }
     @objc private func toggleScreen(){
         if web != nil && pendingEntry == nil && !changingFullScreen {window.toggleFullScreen(nil)}
@@ -278,7 +287,9 @@ import Network
                     Task.detached {await Pairing.lock(server,cookie:updated.cookie)}
                     return
                 }
+                if updated.cookie.value != cookie?.value {(view as? DeskWebView)?.drive.stop()}
                 if updated.renewed && !needsPage {
+                    (view as? DeskWebView)?.drive.connect()
                     _ = try? await view.evaluateJavaScript("document.querySelector('#gate:not([hidden]) #retry:not([hidden])')?.click();void 0")
                     guard !Task.isCancelled,web===view,!quitting else{return}
                 }else{
@@ -448,6 +459,7 @@ import Network
         device=nil
         needsPage=false
         (web as? DeskWebView)?.localPreview.close()
+        (web as? DeskWebView)?.drive.stop()
         endpoint=nil;self.web=nil
         web.configuration.userContentController.removeScriptMessageHandler(forName:"wxdeskDevice")
         web.configuration.userContentController.removeScriptMessageHandler(forName:"wxdeskDisplayMode")
@@ -478,7 +490,11 @@ import Network
         guard let endpoint,let web,!quitting else{return .terminateNow}
         (web as? DeskWebView)?.localPreview.close()
         quitting=true
-        Task {await self.endSession(web,endpoint);sender.reply(toApplicationShouldTerminate:true)}
+        Task {
+            await (web as? DeskWebView)?.drive.shutdown()
+            await self.endSession(web,endpoint)
+            sender.reply(toApplicationShouldTerminate:true)
+        }
         return .terminateLater
     }
     func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error:Error){

@@ -105,7 +105,7 @@ private extension AttachmentPromise {
 
 // Finder reads the local files later, possibly more than once. Keep a short
 // lease even when switching apps, and collect expired leases after relaunch.
-@MainActor private enum CopyCache {
+@MainActor enum CopyCache {
     static let fm=FileManager.default
     static let limit:Int64=512*1024*1024
     static let lifetime:TimeInterval=30*60

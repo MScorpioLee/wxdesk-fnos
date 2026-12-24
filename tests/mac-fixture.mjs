@@ -82,6 +82,7 @@ function localAdapter() {
   // Translate just the paired cookie, keeping all other localhost cookies out.
   const paired = '__Secure-wxdesk_paired';
   const alias = 'wxdesk_test_' + randomBytes(10).toString('hex');
+  let opened,claim;
   let targetPort;
   const server = createServer((req, res) => {
     const host = loopback + ':' + server.address().port;
@@ -105,6 +106,33 @@ function localAdapter() {
     const match = (req.headers.cookie || '').split(';').map(c => c.trim())
       .find(c => c.startsWith(alias + '='));
     if (match) headers.cookie = paired + match.slice(alias.length);
+    // Synthetic click replies only. Real WS gesture attribution is exercised
+    // against the gateway separately in open.test.mjs.
+    if (match && req.method === 'POST' && path === base+'mock-open') {
+      opened = req.url.endsWith('?mounted') ? 'b'.repeat(32) : 'a'.repeat(32);
+      res.writeHead(204).end();
+      return;
+    }
+    if (match && req.method === 'POST' && req.headers['x-wxdesk']==='1' && path.startsWith(base+'api/open/')) {
+      let raw='';
+      req.on('data', b=>{raw+=b});
+      req.on('end',()=>{
+        const body=JSON.parse(raw);
+        const bytes=Buffer.from('wxdesk-chat-file');
+        if(path.endsWith('/poll') && /^[a-f0-9]{32}$/.test(body.nonce)) {
+          if(!opened)return res.writeHead(204).end();
+          claim=opened;opened=null;
+          return res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({
+            id:claim,uri:'file:///config/xwechat_files/wxid_fixture/msg/file/2026-12/sample.txt',
+            size:bytes.length,at:Date.now()
+          }));
+        }
+        if(path.endsWith('/file') && claim==='a'.repeat(32) && body.id===claim)
+          return res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':bytes.length}).end(bytes);
+        res.writeHead(404).end();
+      });
+      return;
+    }
     const proxy = request({
       host: loopback, port: targetPort, method: req.method, path: req.url, agent: false, headers,
     });

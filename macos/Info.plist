@@ -8,12 +8,13 @@
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleLocalizations</key><array><string>zh_CN</string></array>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>28</string>
-  <key>CFBundleShortVersionString</key><string>0.2.8</string>
+  <key>CFBundleVersion</key><string>29</string>
+  <key>CFBundleShortVersionString</key><string>0.2.9</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSNetworkVolumesUsageDescription</key><string>连接后只读访问当前微信的附件盘，在本机打开你点击的文档。</string>
   <key>NSLocalNetworkUsageDescription</key><string>仅连接你填写的飞牛工作台地址，在局域网内显示微信画面和收发文件。</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>NSHumanReadableCopyright</key><string>个人 NAS 测试版 · 非腾讯或飞牛官方产品</string>

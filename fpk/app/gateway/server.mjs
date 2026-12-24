@@ -9,8 +9,10 @@ import { randomBytes, timingSafeEqual, scrypt } from 'node:crypto';
 import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
+import { createDAV } from './dav.mjs';
 import { createExchange } from './exchange.mjs';
-import { createClipboardRelay, clipboardBody } from './clipboard.mjs';
+import { createFileRelay, clipboardBody } from './clipboard.mjs';
+import { createOpener, openBody } from './open.mjs';
 import { createDevices, deviceOrigin, DeviceError } from './devices.mjs';
 import { storageMessage } from './storage.mjs';
 import { join } from 'node:path';
@@ -115,7 +117,8 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   const lan=lanChecks(()=>forwardMode==='auto'?forwardAddresses():[],forwardPort,base);
   const httpOK=h=>allowLanHttp(h)||(!h[forward]&&lan.verified(h));
   const fixedExchange=shareRoot?createExchange(shareRoot,exchangeFolder):null;
-  const clipboard=createClipboardRelay();
+  const relay=createFileRelay();
+  const opener=createOpener(relay);
   // Production connects to a single private socket. The loopback option supports the
   // standalone test harness only. Never use it as a fallback for a missing socket.
   const primary=profiles?.items.get('1')??{id:'1',name:'微信 1',storage:defaultStorage,environment:defaultEnvironment,upstreamSocket,internalPassword};
@@ -157,6 +160,8 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   // the administrator out of the fnOS desktop.
   const ownerLimit={failures:0,retryAt:0},lanLimit={failures:0,retryAt:0};
   const sessions=new Map();
+  const dav=createDAV(opener,s=>sessions.get(s.token)===s&&!s.controller.signal.aborted&&
+    Date.now()<s.expiresAt&&Date.now()-s.touched<=100000&&available(s.desk));
   let invitation;
   function endInvitation(state){
     if(!invitation)return;
@@ -166,6 +171,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   function closeOne(session){
     if(!sessions.delete(session.token))return;
     if(invitation?.owner===session)endInvitation('expired');
+    opener.release(session);
     session.controller.abort();
     for(const c of session.connections)c.destroy();
     session.connections.clear();
@@ -292,6 +298,10 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
     // forwardHeaders has already required a loopback TLS terminator and a
     // matching Origin whenever present. POST routes also require Origin.
     const deviceAuth=h[forward]&&proto==='https'&&deviceOrigin('https://'+h.host);
+    if(url.startsWith(base+'dav/')){
+      if(!deviceAuth||h['sec-fetch-site']||h.origin)return fail(res,403,'仅支持已授权设备的 HTTPS 附件盘。');
+      return dav.handle(req,res);
+    }
     const active=currentSession(h);
     const desk=active?.desk??primary;
     const {storage,environment}=desk;
@@ -352,23 +362,36 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
     if(url.startsWith(api)){
       if(method!=='POST'||!h.origin||!proto||h['x-wxdesk']!=='1'||!/^application\/json(?:\s*;|$)/i.test(h['content-type']||''))
         return fail(res,403,'请求来源无效，请在飞牛窗口内重试。');
-      const copiedFile=url===api+'clipboard/file';
-      if(copiedFile&&!active)return fail(res,401,'请重新解锁。');
-      if(copiedFile&&('content-encoding' in h||req.headersDistinct?.['content-type']?.length>1||
+      const copiedFile=url===api+'clipboard/file',openPoll=url===api+'open/poll',openFile=url===api+'open/file';
+      const attachment=copiedFile||openPoll||openFile;
+      if(attachment&&!active)return fail(res,401,'请重新解锁。');
+      if(attachment&&('content-encoding' in h||req.headersDistinct?.['content-type']?.length>1||
           !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(h['content-type'])))
         return fail(res,400,'请求格式错误。');
       const epoch=generation;
       let body;
-      try{body=await parseBody(req,copiedFile?clipboardBody:JSON.parse)}catch{return fail(res,400,'请求格式错误。')}
+      try{body=await parseBody(req,copiedFile?clipboardBody:attachment?openBody:JSON.parse)}catch{return fail(res,400,'请求格式错误。')}
       const trustedLogin=url===api+'device-challenge'||url===api+'device-login';
       if(epoch!==generation)return fail(res,trustedLogin?409:401,'工作台已锁定，请重试。');
       const session=currentSession(h);
-      if(copiedFile){
+      if(url===api+'open/mount'){
+        if(!active||active!==session||!deviceAuth||!available(desk)||Object.keys(body).length||
+            'content-encoding' in h)return fail(res,403,'仅允许在已连接的 HTTPS 客户端挂载。');
+        const ticket=dav.issue(session);
+        return ticket?json(res,200,ticket):fail(res,429,'请稍后重试。');
+      }
+      if(attachment){
         if(session!==active)return fail(res,401,'请重新解锁。');
         if(!available(desk)||(!storage&&!fixedExchange))return fail(res,503,'文件暂不可用。');
-        return clipboard(res,desk,body.fingerprint,{
+        const access={
           signal:session.controller.signal,isActive:()=>currentSession(h)===session&&available(desk),
-          fail:status=>fail(res,status,'无法取回文件，请重新复制后再试。')
+          fail:status=>fail(res,status,'无法取回文件，请重新操作。')
+        };
+        if(copiedFile)return relay(res,desk,body,access);
+        if(openFile?!body.id:!body.nonce)return fail(res,400,'请求格式错误。');
+        if(openFile)return opener.file(res,session,body.id,access);
+        return opener.poll(res,session,body.nonce,{
+          ...access,reply:event=>event?json(res,200,event):res.writeHead(204,security).end()
         });
       }
       if(trustedLogin){
@@ -569,6 +592,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
           if(reply.headers[k])lines.push(k+': '+reply.headers[k]);
         client.write(lines.join('\r\n')+'\r\n\r\n');
         if(extra.length)client.write(extra);if(head.length)peer.write(head);
+        opener.observe(session,client,head,Boolean(reply.headers['sec-websocket-extensions']));
         client.pipe(peer).pipe(client);
       });
       out.end();
