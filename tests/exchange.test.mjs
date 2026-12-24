@@ -1,8 +1,10 @@
 import { strict as assert } from 'node:assert';
 import { once } from 'node:events';
-import {
+import fs from 'node:fs';
+import fsp, {
   chmod, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -164,6 +166,89 @@ test('refuses redirected box directories and unsafe staging directories', async 
   assert.deepEqual(await readdir(outside), ['other']);
 });
 
+// Simulate ACL inheritance after a successful creation, before the gateway
+// receives the new inode. Each test still uses real temporary files and fds.
+function inheritModes(t, { ignore, replace, directory = 0o705, file = 0o700 } = {}) {
+  const { mkdirSync, openSync, fchmodSync } = fs;
+  const open = fsp.open;
+  const changes = [];
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(fs, 'mkdirSync', (path, options) => {
+    const result = mkdirSync(path, options);
+    if (path.endsWith('/.wxdesk-uploads')) fs.chmodSync(path, directory);
+    return result;
+  });
+  t.mock.method(fs, 'openSync', (path, ...args) => {
+    if (replace && path.endsWith('/.wxdesk-uploads')) {
+      fs.renameSync(path, path + '.old');
+      mkdirSync(path);
+      fs.chmodSync(path, 0o705);
+    }
+    return openSync(path, ...args);
+  });
+  t.mock.method(fsp, 'open', async (path, flags, ...args) => {
+    const handle = await open(path, flags, ...args);
+    if (flags & fs.constants.O_EXCL) await handle.chmod(file);
+    return handle;
+  });
+  t.mock.method(fs, 'fchmodSync', (fd, mode) => {
+    const s = fs.fstatSync(fd);
+    const kind = s.isDirectory() ? 'directory' : 'file';
+    changes.push([kind, s.mode & 0o777, mode, s.isFile() ? s.size : null]);
+    if (kind !== ignore) fchmodSync(fd, mode);
+  });
+  syncBuiltinESMExports();
+  return changes;
+}
+
+test('new staging and upload inodes are tightened before any bytes are written', async t => {
+  const { partial, stage, outbox } = await fixture(t);
+  const changes = inheritModes(t);
+  const { req, result, name } = await partial();
+  assert.deepEqual(changes, [['directory', 0o705, 0o700, null], ['file', 0o700, 0o600, 0]]);
+  assert.equal((await stat(stage)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(stage, name))).mode & 0o777, 0o600);
+  req.end('5678');
+  assert.equal((await result).status, 201);
+  assert.equal((await stat(join(outbox, 'test.bin'))).mode & 0o777, 0o600);
+  assert.equal(await readFile(join(outbox, 'test.bin'), 'utf8'), '12345678');
+});
+
+test('new private objects with the requested mode need no chmod', async t => {
+  const { send } = await fixture(t);
+  const changes = inheritModes(t, { directory: 0o700, file: 0o600 });
+  assert.equal((await send(upload('ok'), 'safe')).status, 201);
+  assert.deepEqual(changes, []);
+});
+
+for (const ignore of ['directory', 'file']) {
+  test('an ineffective ' + ignore + ' chmod fails closed and publishes nothing', async t => {
+    const { send, stage, outbox } = await fixture(t);
+    const changes = inheritModes(t, { ignore });
+    assert.equal((await send(upload('blocked'), 'secret')).status, 403);
+    assert.equal(changes.at(-1)[0], ignore);
+    assert.deepEqual(await readdir(outbox), []);
+    if (ignore === 'directory') await assert.rejects(stat(stage), {code:'ENOENT'});
+    else assert.deepEqual(await readdir(stage), []);
+  });
+}
+
+for (const replace of [false, true]) {
+  test((replace ? 'a swapped' : 'a pre-existing') + ' 0705 staging directory is never chmodded', async t => {
+    const { send, stage, outbox } = await fixture(t);
+    if (!replace) {
+      await mkdir(stage);
+      await chmod(stage, 0o705);
+    }
+    const changes = inheritModes(t, { replace });
+    assert.equal((await send(upload('unsafe'), 'blocked')).status, 403);
+    assert.deepEqual(changes, []);
+    assert.equal((await stat(stage)).mode & 0o777, 0o705);
+    if (replace) assert.equal((await stat(stage + '.old')).mode & 0o777, 0o705);
+    assert.deepEqual(await readdir(outbox), []);
+  });
+}
+
 test('multiple chunks appear as one complete file only after publication', async t => {
   const { send, partial, outbox, stage } = await fixture(t);
   const { req, result } = await partial();
@@ -175,6 +260,20 @@ test('multiple chunks appear as one complete file only after publication', async
   assert.equal((await stat(join(outbox, 'test.bin'))).nlink, 1);
   assert.deepEqual(await readdir(stage), []);
 });
+
+for (const changeStage of [true, false]) {
+  test('mid-upload permission changes block publication of ' + (changeStage ? 'staged contents' : 'the upload'), async t => {
+    const { partial, stage, outbox } = await fixture(t);
+    const { req, result, name } = await partial();
+    if (changeStage) await chmod(stage, 0o705);
+    else await chmod(join(stage, name), 0o700);
+    req.end('5678');
+    assert.equal((await result).status, changeStage ? 403 : 409);
+    assert.deepEqual(await readdir(stage), []);
+    assert.deepEqual(await readdir(outbox), []);
+    assert.equal((await stat(stage)).mode & 0o777, changeStage ? 0o705 : 0o700);
+  });
+}
 
 test('replacing the destination directory while writing does not redirect publication', async t => {
   const { partial, outbox, outside, stage } = await fixture(t);

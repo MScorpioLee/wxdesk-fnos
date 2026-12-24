@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -380,7 +380,7 @@ test('single mode rejects mixed requests, unsafe roots and grants for an ancesto
   assert.ok(!existsSync(config) && !existsSync(ticket));
 });
 
-test('single mode neither adopts pre-existing destinations nor removes unrelated files on rollback', async t => {
+test('single mode rejects conflicting destinations and preserves unrelated files on rollback', async t => {
   const { storage, parents, dir, config, ticket } = fixture(t);
   const location = parents.profile;
   const request = { root: location };
@@ -410,6 +410,158 @@ test('single mode neither adopts pre-existing destinations nor removes unrelated
   renameSync(gateway + '-away', gateway);
   assert.ok(!existsSync(config) && !existsSync(ticket));
 });
+
+// A failed first setup can leave the app's own otherwise empty profile root
+// behind. It is the only pre-existing destination eligible for recovery.
+function residual(t, single, bits = 0o705) {
+  const data = fixture(t);
+  const {parents, profile} = data;
+  const request = single ? {root: parents.profile} : parents;
+  const exchange = single ? join(parents.profile, '微信工作台收发') : data.exchange;
+  const backup = single ? join(parents.profile, '微信工作台备份') : data.backup;
+  chmodSync(folder(profile), bits); // independent of the invoking user's umask
+  return {...data, request, exchange, backup, original: id(profile)};
+}
+
+for (const single of [true, false]) {
+  const layout = single ? 'single root' : 'three roots';
+  for (const bits of [0o705, 0o700]) {
+    test(layout + ' recovers an owned empty profile in place, mode ' + bits.toString(8), async t => {
+      const {storage, request, profile, original, config, ticket, home, exchange, mounts, start} =
+        residual(t, single, bits);
+      assert.equal(lstatSync(profile).uid, process.getuid());
+      await storage.configure(uid, request, valid);
+      assert.ok(storage.available);
+      assert.equal(id(profile), original);
+      assert.equal(lstatSync(profile).mode & 0o7777, 0o700);
+      assert.equal(mode(home), 0o700);
+      assert.equal(realpathSync.native(join(mounts, 'profile')), home);
+      assert.deepEqual(read(ticket).trim().split(' ').slice(1), [id(home), id(exchange)]);
+      const saved = JSON.parse(read(config));
+      assert.equal(saved.ids.profile, original.split(':')[1]);
+      assert.equal(mode(join(profile, '.wxdesk-location')), 0o600);
+      assert.equal(read(join(profile, '.wxdesk-location')), saved.ids.markers.profile);
+      assert.equal(saved.layout, single ? 'single' : undefined);
+      const next = start();
+      await next.refresh();
+      assert.ok(next.available && existsSync(ticket));
+      await refused(next.configure(uid, request, valid));
+      // A saved account must never reclaim a newly substituted empty folder.
+      renameSync(profile, profile + '-saved');
+      folder(profile);
+      await next.refresh();
+      assertBlocked(next, ticket);
+      assert.deepEqual(readdirSync(profile), []);
+    });
+  }
+
+  test(layout + ' leaves the original empty profile intact on failed commit and permits retry', async t => {
+    const {storage, request, profile, original, dir, config, ticket, exchange, backup} = residual(t, single);
+    const gateway = join(dir, 'gateway');
+    renameSync(gateway, gateway + '-away');
+    await refused(storage.configure(uid, request, valid));
+    assert.equal(storage.status.storageRequired, true);
+    assert.equal(id(profile), original);
+    assert.equal(mode(profile), 0o700);
+    assert.deepEqual(readdirSync(profile), []);
+    for (const p of [config, ticket, exchange, backup]) assert.ok(!existsSync(p));
+    renameSync(gateway + '-away', gateway);
+    await storage.configure(uid, request, valid);
+    assert.ok(storage.available && existsSync(ticket));
+    assert.equal(id(profile), original);
+    assert.equal(mode(profile), 0o700);
+  });
+}
+
+test('nonempty profiles including hidden entries, old markers and empty home are never adopted', async t => {
+  const {storage, request, profile, original, config, ticket, exchange, backup} = residual(t, true);
+  for (const name of ['保留.txt', '.hidden', '.wxdesk-location', 'home']) {
+    const entry = join(profile, name);
+    if (name === 'home') folder(entry);
+    else writeFileSync(entry, 'retained');
+    await refused(storage.configure(uid, request, valid));
+    assert.equal(id(profile), original);
+    assert.equal(mode(profile), 0o705);
+    assert.deepEqual(readdirSync(profile), [name]);
+    if (name === 'home') assert.deepEqual(readdirSync(entry), []);
+    else assert.equal(read(entry), 'retained');
+    for (const p of [config, ticket, exchange, backup]) assert.ok(!existsSync(p));
+    rmSync(entry, {recursive:true});
+  }
+});
+
+test('an empty profile does not allow adopting pre-existing exchange or backup directories', async t => {
+  const {storage, request, profile, original, config, ticket, exchange, backup} = residual(t, true);
+  for (const other of [exchange, backup]) {
+    const before = id(folder(other));
+    await refused(storage.configure(uid, request, valid));
+    assert.equal(id(other), before);
+    assert.deepEqual(readdirSync(other), []);
+    assert.equal(id(profile), original);
+    assert.equal(mode(profile), 0o705);
+    assert.deepEqual(readdirSync(profile), []);
+    assert.ok(!existsSync(config) && !existsSync(ticket));
+    rmSync(other, {recursive:true});
+  }
+});
+
+test('profile recovery rejects symlinks, other owners and modes outside the precise allowlist', async t => {
+  const {storage, request, profile, original, config, ticket, exchange, backup} = residual(t, false);
+  const real = profile + '-original';
+  renameSync(profile, real);
+  symlinkSync(real, profile, 'dir');
+  await refused(storage.configure(uid, request, valid));
+  assert.ok(lstatSync(profile).isSymbolicLink());
+  assert.equal(mode(real), 0o705);
+  assert.deepEqual(readdirSync(real), []);
+  unlinkSync(profile);
+  renameSync(real, profile);
+  // Simulate a different application uid without requiring a privileged chown.
+  const other = process.getuid() + 1;
+  const mocked = t.mock.method(process, 'getuid', () => other);
+  try { await refused(storage.configure(uid, request, valid)); }
+  finally { mocked.mock.restore(); }
+  assert.equal(mode(profile), 0o705);
+  for (const bits of [0o720, 0o702, 0o777, 0o755, 0o750]) {
+    chmodSync(profile, bits);
+    await refused(storage.configure(uid, request, valid));
+    assert.equal(mode(profile), bits);
+    assert.equal(id(profile), original);
+    assert.deepEqual(readdirSync(profile), []);
+  }
+  for (const p of [config, ticket, exchange, backup]) assert.ok(!existsSync(p));
+});
+
+for (const operation of ['replace', 'populate']) {
+  test('profile recovery rejects a directory ' + (operation === 'replace' ? 'replaced' : 'populated') +
+      ' during the ACL wait', async t => {
+    const {storage, request, profile, original, state, checks, config, ticket, exchange, backup} = residual(t, true);
+    let release;
+    state.wait = new Promise(resolve => { release = resolve; });
+    const pending = storage.configure(uid, request, valid);
+    assert.equal(checks.length, 1);
+    assert.equal(mode(profile), 0o705);
+    assert.deepEqual(readdirSync(profile), []);
+    if (operation === 'replace') {
+      renameSync(profile, profile + '-original');
+      folder(profile);
+    } else writeFileSync(join(profile, '.new'), 'keep');
+    release();
+    await refused(pending);
+    if (operation === 'replace') {
+      assert.equal(id(profile + '-original'), original);
+      assert.equal(mode(profile + '-original'), 0o705);
+      assert.deepEqual(readdirSync(profile + '-original'), []);
+      assert.deepEqual(readdirSync(profile), []);
+    } else {
+      assert.equal(id(profile), original);
+      assert.equal(mode(profile), 0o705);
+      assert.deepEqual(readdirSync(profile), ['.new']);
+      assert.equal(read(join(profile, '.new')), 'keep');
+    }
+    for (const p of [config, ticket, exchange, backup]) assert.ok(!existsSync(p));
+  });
+}
 
 test('single mode checks parent identity and competing reservations again after ACL waits', async t => {
   const conflicts = new Set();

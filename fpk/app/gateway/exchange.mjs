@@ -2,8 +2,8 @@
 // from clients, and never traverse links below the provisioned fnOS share.
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, constants as C, fstatSync, linkSync, lstatSync, mkdirSync,
-  openSync, realpathSync, unlinkSync,
+  closeSync, constants as C, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync,
+  openSync, realpathSync, rmdirSync, unlinkSync,
 } from 'node:fs';
 import { lstat, open, opendir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -46,6 +46,8 @@ function validName(name) {
     Buffer.byteLength(name) <= 255 && !/[/\\:\p{Cc}\u2028-\u202e\u2066-\u2069\ufffd]/u.test(name);
 }
 const same = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
+const owned = s => s.uid === BigInt(process.getuid());
+const mode = s => s.mode & 0o7777n;
 const ordinary = (s, dir) => s.isFile() && s.nlink === 1n && s.dev === dir.id.dev;
 const describe = (box, name, s) => ({
   name, size: Number(s.size), mtimeMs: Number(s.mtimeNs) / 1e6, box,
@@ -54,25 +56,49 @@ const describe = (box, name, s) => ({
 // A directory handle pins the selected inode across asynchronous operations.
 // Only the trusted root can be a fnOS-managed symlink. Never chmod existing ACLs.
 function pinDirectory(path, fds, { parent, privateOnly = false, shareLink } = {}) {
+  let created;
   if (parent) {
-    try { mkdirSync(path, { mode: 0o700 }); }
+    try {
+      mkdirSync(path, { mode: 0o700 });
+      if (privateOnly) created = lstatSync(path, big);
+    }
     catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
   const fd = openSync(path, C.O_DIRECTORY | C.O_RDONLY | C.O_NOFOLLOW);
   fds.push(fd);
   const id = fstatSync(fd, big);
   requireThat(id.isDirectory() && (!parent || id.dev === parent.id.dev), 403);
-  if (privateOnly) {
-    requireThat(id.uid === BigInt(process.getuid()) && !(id.mode & 0o077n), 403);
-  }
   const anchored = process.platform === 'linux' ? '/proc/self/fd/' + fd : realpathSync.native(path);
-  const verify = () => {
+  const verifyPath = () => {
     parent?.verify();
     if (shareLink) requireThat(realpathSync.native(shareLink) === path, 403);
-    requireThat(same(id, lstatSync(path, big)), 403);
+    const current = lstatSync(path, big);
+    requireThat(same(id, current), 403);
     if (process.platform !== 'linux') requireThat(realpathSync.native(path) === anchored, 403);
+    return current;
   };
-  verify();
+  const verify = () => {
+    const current = verifyPath();
+    if (privateOnly) requireThat(owned(current) && mode(current) === 0o700n, 403);
+  };
+  if (created) {
+    // fnOS can add inherited permissions despite mkdir's requested mode.
+    // Only tighten the newly created staging inode, never an existing ACL.
+    requireThat(created.isDirectory() && owned(created) && owned(id) && same(id, created), 403);
+    requireThat(owned(verifyPath()), 403);
+    try {
+      if (mode(id) !== 0o700n) {
+        fchmodSync(fd, 0o700);
+        const result = fstatSync(fd, big);
+        requireThat(same(id, result) && owned(result) && mode(result) === 0o700n, 403);
+      }
+      verify();
+    } catch (e) {
+      // A failed first attempt must not strand an unsafe empty staging area.
+      try { if (owned(verifyPath())) rmdirSync(path); } catch {}
+      throw e;
+    }
+  } else verify();
   return { path: anchored, id, verify };
 }
 
@@ -166,16 +192,24 @@ async function upload(req, dir, stage, name, check, signal) {
   const file = await open(tmp, C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o600);
   let original;
   try {
-    original = await file.stat(big);
-    requireThat(ordinary(original, stage), 403);
+    original = fstatSync(file.fd, big);
+    const privateFile = s => ordinary(s, stage) && owned(s) && same(original, s) && mode(s) === 0o600n;
+    stage.verify();
+    requireThat(ordinary(original, stage) && owned(original) && original.size === 0n &&
+      same(original, lstatSync(tmp, big)), 403);
+    // O_EXCL guarantees this is our new file. Verify the actual result of
+    // fchmod before consuming a single byte, including on ACL-backed shares.
+    if (mode(original) !== 0o600n) fchmodSync(file.fd, 0o600);
+    const ready = fstatSync(file.fd, big);
+    requireThat(privateFile(ready) && ready.size === 0n && same(ready, lstatSync(tmp, big)), 403);
     await receive(req, file, length, check, signal);
     const finished = await file.stat(big);
-    requireThat(ordinary(finished, stage) && finished.size === BigInt(length), 409);
+    requireThat(privateFile(finished) && finished.size === BigInt(length), 409);
     check();
     stage.verify();
     dir.verify();
     const source = lstatSync(tmp, big);
-    requireThat(same(finished, source) && ordinary(source, stage) &&
+    requireThat(privateFile(source) &&
       source.ctimeNs === finished.ctimeNs, 409);
     // link(2) publishes all bytes at once and fails if any destination exists.
     // Keep this commit and the removal of the private name in one event-loop turn.

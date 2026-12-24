@@ -1,7 +1,7 @@
 // Only the authenticated fnOS owner can select storage. The native process
 // owns the control files. Docker receives neither parent folders nor API tokens.
 import {
-  closeSync, constants as C, fstatSync, lstatSync, mkdirSync, openSync,
+  closeSync, constants as C, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync,
   readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import {join, normalize, isAbsolute} from 'node:path';
@@ -64,7 +64,7 @@ function canonical(p){
 
 // Carry handles across operations. On Linux child creation is anchored at the
 // opened directory even if another NAS user concurrently renames an ancestor.
-function provision(parents,initial,commit){
+function provision(parents,initial,previous,commit){
   const handles=[],created=[],markers=[];
   function pin(path){
     const id=identity(canonical(path));
@@ -73,18 +73,40 @@ function provision(parents,initial,commit){
     const info=fstatSync(fd,big);
     const verify=()=>ensure(id===identity(canonical(path))&&identity(info)===id);
     verify();
-    return {id,verify,path,anchor:process.platform==='linux'?'/proc/self/fd/'+fd:path};
+    return {fd,id,verify,path,anchor:process.platform==='linux'?'/proc/self/fd/'+fd:path};
   }
-  function child(parent,name){
+  function empty(p){
+    const reader=opendirSync(p.anchor);
+    try{return reader.readSync()===null}finally{reader.closeSync()}
+  }
+  const occupied=name=>'「'+name+'」已存在，工作台不会覆盖原资料。请为当前微信选择新的专用文件夹。';
+  const permissions='飞牛未允许工作台设置私有子目录权限。请确认存储卷在线，且已授予工作台读写权限。';
+  function child(parent,name,reuse=false){
     parent.verify();
     const anchored=join(parent.anchor,name);
-    ensure(!stat(anchored),'已存在同名工作台子目录。为保护原有资料，请选择其他文件夹。');
-    mkdirSync(anchored,{mode:0o700});
+    if(!reuse){
+      ensure(!stat(anchored),occupied(name));
+      mkdirSync(anchored,{mode:0o700});
+    }
     const info=stat(anchored);
-    ensure(privateDir(info));
-    created.push({anchored,id:identity(info),parent});
+    ensure(info?.isDirectory()&&own(info)&&info.dev===fstatSync(parent.fd,big).dev,occupied(name));
+    if(!reuse)created.push({anchored,id:identity(info),parent});
     const p=pin(join(parent.path,name));
     ensure(p.id===identity(info));
+    if(reuse){
+      // 0.2.7 could leave exactly the first, app-owned, empty profile
+      // directory when a trimacl volume inherited 0705 despite mkdir(0700).
+      ensure(name===labels.profile&&previous&&p.id===identity(previous)&&
+        info.ctimeNs===previous.ctimeNs&&[0o705n,0o700n].includes(info.mode&0o7777n)&&empty(p),occupied(name));
+    }
+    parent.verify();p.verify();
+    if((info.mode&0o7777n)!==0o700n){
+      try{fchmodSync(p.fd,0o700)}catch{throw new Problem(permissions)}
+    }
+    const after=fstatSync(p.fd,big);
+    ensure(own(after)&&(after.mode&0o7777n)===0o700n,permissions);
+    if(reuse)ensure(empty(p),occupied(name));
+    parent.verify();p.verify();
     return p;
   }
   try{
@@ -98,9 +120,13 @@ function provision(parents,initial,commit){
     }
     ensure(new Set([...pinned.values()].map(p=>p.id)).size===pinned.size,invalid);
     const roots=Object.fromEntries(keys.map(k=>[k,pinned.get(parents[k])]));
-    for(const k of keys) ensure(!stat(join(roots[k].anchor,labels[k])),
-      '选择的位置已经有「'+labels[k]+'」。工作台不会覆盖原资料，请选择新的位置。');
-    const children=Object.fromEntries(keys.map(k=>[k,child(roots[k],labels[k])]));
+    // Check every sibling before touching even a recoverable empty directory.
+    for(const k of keys){
+      const found=stat(join(roots[k].anchor,labels[k]));
+      if(k==='profile'&&previous)ensure(found&&identity(found)===identity(previous),occupied(labels[k]));
+      else ensure(!found,occupied(labels[k]));
+    }
+    const children=Object.fromEntries(keys.map(k=>[k,child(roots[k],labels[k],k==='profile'&&!!previous)]));
     const home=child(children.profile,'home');
     child(children.exchange,'收件');child(children.exchange,'待发送');
     const ids={parents:{},markers:{}};
@@ -109,16 +135,29 @@ function provision(parents,initial,commit){
       ids.parents[k]=roots[k].id.split(':')[1];
       ids[k]=children[k].id.split(':')[1];
       const code=randomUUID();
-      writeFileSync(join(children[k].anchor,marker),code,{mode:0o600,flag:'wx',flush:true});
-      markers.push({dir:children[k],code});
+      const fd=openSync(join(children[k].anchor,marker),C.O_WRONLY|C.O_CREAT|C.O_EXCL|C.O_NOFOLLOW,0o600);
+      try{
+        const info=fstatSync(fd,big);
+        ensure(info.isFile()&&own(info)&&info.nlink===1n);
+        markers.push({dir:children[k],id:identity(info),code});
+        if((info.mode&0o7777n)!==0o600n)fchmodSync(fd,0o600);
+        ensure((fstatSync(fd,big).mode&0o7777n)===0o600n,permissions);
+        writeFileSync(fd,code);
+        fsyncSync(fd);
+      }finally{closeSync(fd)}
       ids.markers[k]=code;
     }
     ids.home=home.id.split(':')[1];
     return commit(ids);
   }catch(e){
     // Roll back only our own empty directories. Never remove user content.
-    for(const {dir,code} of markers){
-      try{dir.verify();if(marked(dir.anchor,code))unlinkSync(join(dir.anchor,marker))}catch{}
+    for(const {dir,id,code} of markers){
+      try{
+        dir.verify();
+        const path=join(dir.anchor,marker), s=stat(path);
+        if(s?.isFile()&&own(s)&&s.nlink===1n&&identity(s)===id&&
+            (s.size===0n||marked(dir.anchor,code)))unlinkSync(path);
+      }catch{}
     }
     for(const {parent,anchored,id} of created.reverse()){
       try{parent.verify();const s=stat(anchored);if(s&&identity(s)===id)rmdirSync(anchored)}catch{}
@@ -259,11 +298,12 @@ export function createStorage({dir,target,share,fnos=createFnos(),isLocal=localP
     busy=true;
     try{
       const initial=new Map(paths.map(p=>[p,identity(canonical(p))]));
+      const previous=stat(join(parents.profile,labels.profile));
       await check(uid,paths);
       ensure(stillValid()&&enabled,'工作台已锁定，请重新解锁。');
       ensure(!stat(file),'目录已经保存，请刷新。');
       selection(parents,single); // Recheck reservations after the async ACL check.
-      const destination=provision(parents,initial,ids=>{
+      const destination=provision(parents,initial,previous,ids=>{
         const record={version:1,uid,parents,ids,...(single?{layout:'single'}:{})};
         const locations=verify(record);
         writeAtomic(file,JSON.stringify(record));
