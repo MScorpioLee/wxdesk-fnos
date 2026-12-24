@@ -204,6 +204,54 @@ class RuntimeTest(unittest.TestCase):
                 engine.launch(self.api.connect, Mock(), lambda:False, self.var, self.share, self.uid)
         self.assertEqual(self.api.history, [])
 
+    def test_source_allowlist_precedes_engine_access_and_subscription(self):
+        shared = engine.SharedImage(self.api.connect)
+        for bad in ('', 'AUTO', 'hub ', 'ghcr\npause', 'system 2', 'https://other.invalid',
+                    'ghcr.io', 'other', None, 1, ['hub'], {}):
+            with self.subTest(source=bad):
+                with self.assertRaises(engine.ImageError):
+                    engine.launch(self.api.connect, Mock(), lambda: False, self.var, self.share, self.uid,
+                                  source=bad)
+                with self.assertRaises(engine.ImageError):
+                    shared.get(Mock(), lambda: False, bad)
+                with self.assertRaises(engine.ImageError):
+                    engine.Pull(self.api.connect, bad)
+        self.assertIsNone(shared.active)
+        self.assertEqual(self.api.history, [])
+
+    def test_direct_launch_preserves_auto_call_and_forwards_manual_source_only(self):
+        for source in ('auto', 'ghcr', 'hub', 'system'):
+            with self.subTest(source=source), patch.object(engine, 'ensure_image', return_value=IMAGE) as download:
+                publish, stopping = Mock(), lambda: False
+                owner = engine.launch(self.api.connect, publish, stopping, self.var, self.share, self.uid,
+                                      source=source)
+                args = () if source == 'auto' else (source,)
+                download.assert_called_once_with(self.api.connect, publish, stopping, *args)
+                engine.retire(self.api.connect, owner)
+
+    def test_supervisor_only_routes_fixed_sources_and_keeps_automatic_restarts_compatible(self):
+        self.extra('2')
+        with patch.object(engine, 'allowed_volume', return_value=True), patch.object(
+                engine, 'ensure_image', return_value=IMAGE) as download:
+            send, until, close = self.supervisor()
+            send(b'install untrusted\ninstall 01 hub\ninstall ghcr 2\ninstall GHCR\n'
+                 b'install hub extra\ninstall 2 https://other.invalid\ninstall g')
+            send(b'hcr\n')
+            self.assertEqual(until(lambda m: m.get('started'))['profileId'], '1')
+            self.assertEqual(download.call_args.args[3:], ('ghcr',))
+            send(b'pause hub\npause 1 ghcr\ninstall 2 hub\n')
+            self.assertEqual(until(lambda m: m.get('started'))['profileId'], '2')
+            self.assertEqual(download.call_args.args[3:], ('hub',))
+            send(b'pause 2\ninstall 2 system\n')
+            self.assertEqual(until(lambda m: m.get('started'))['profileId'], '2')
+            self.assertEqual(download.call_args.args[3:], ('system',))
+            send(b'pause 2\ninstall 2\n')
+            self.assertEqual(until(lambda m: m.get('started'))['profileId'], '2')
+            self.assertEqual(len(download.call_args.args), 3)
+            self.assertEqual(download.call_count, 4)
+            self.assertTrue(self.api.containers[engine.NAME]['State']['Running'])
+            close()
+
     def test_fresh_layout_leaves(self):
         home = self.var / '微信工作台资料/home'
         box = self.var / '微信工作台收发'
@@ -379,6 +427,31 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(until(lambda m: m.get('started'))['profileId'], '2')
             download.assert_called_once()
             self.assertEqual(list(self.api.containers), [engine.container_name('2')])
+            close()
+
+    def test_different_source_requests_share_the_first_active_pull(self):
+        self.extra('2')
+        release = threading.Event()
+
+        def pull(connect, publish, stopping, source):
+            publish({'phase':'downloading', 'downloaded':123})
+            if not release.wait(3):
+                raise TimeoutError()
+            return IMAGE
+
+        with patch.object(engine, 'allowed_volume', return_value=True), patch.object(
+                engine, 'ensure_image', side_effect=pull) as download:
+            send, until, close = self.supervisor()
+            try:
+                send(b'install 2 ghcr\n')
+                self.assertEqual(until(lambda m: m.get('downloaded') == 123)['profileId'], '2')
+                send(b'install hub\n')
+                self.assertEqual(until(lambda m: m.get('downloaded') == 123)['profileId'], '1')
+            finally:
+                release.set()
+            self.assertEqual({until(lambda m: m.get('started'))['profileId'] for _ in range(2)}, {'1', '2'})
+            download.assert_called_once()
+            self.assertEqual(download.call_args.args[3:], ('ghcr',))
             close()
 
     def test_cross_profile_storage_and_oom_are_isolated(self):

@@ -90,6 +90,49 @@ test('fnOS restores the stripped web port only from a matching browser origin or
   }
 });
 
+test('native VPN HTTPS keeps the browser port and a Secure session across an HTTP internal hop', async t => {
+  const {status, post, addresses} = await fixture(t);
+  const https = 'https://' + nas + ':5667';
+  const headers = {referer:https + base, 'x-forwarded-proto':'http', 'x-real-ip':vpn};
+  const send = {...headers, origin:https};
+  const password = 'A72b9z';
+  assert.equal((await status(undefined, headers)).data.setup, true);
+  const setup = await post('setup', {password}, undefined, send);
+  assert.equal(setup.status, 200);
+  assert.match(setup.headers['Set-Cookie'], /^__Secure-wxdesk=.*; Secure/);
+  assert.equal((await status(setup.cookie, headers)).data.unlocked, true);
+  assert.equal((await status(setup.cookie, {...headers, referer:page})).data.unlocked, false);
+  assert.equal((await post('lock', {}, setup.cookie, send)).status, 200);
+  const login = await post('unlock', {password}, undefined, {...send,host:nas+':5667'});
+  assert.equal(login.status, 200);
+  assert.equal((await status(login.cookie, headers)).data.unlocked, true);
+  const socket = {...send, host:nas, referer:undefined, upgrade:'websocket'};
+  restoreNativePort(socket, addresses);
+  assert.equal(socket.host, nas+':5667');
+  assert.equal(socket['x-forwarded-proto'], 'https');
+});
+
+test('native HTTPS compatibility does not override public, conflicting or unauthenticated evidence', async t => {
+  const {post, addresses} = await fixture(t);
+  const https = 'https://' + nas + ':5667';
+  const send = {origin:https, referer:https+base, 'x-forwarded-proto':'http', 'x-real-ip':vpn};
+  for (const change of [
+    {'x-real-ip':undefined}, {'x-real-ip':'203.0.113.8'}, {'x-forwarded-for':vpn+', 203.0.113.8'},
+    {'x-trim-userid':undefined}, {'x-trim-isadmin':'false'}, {origin:'null'}, {via:'proxy'},
+    {'x-forwarded-host':other}, {'x-forwarded-proto':'https,http'}, {'sec-fetch-site':'cross-site'},
+    {referer:undefined,'sec-fetch-site':'same-origin'}, {referer:page}, {referer:'https://'+other+':5667/'},
+    {origin:'https://'+nas+':7777'}, {host:nas+':7777'}, {host:other}, {host:'nas.example.test'},
+  ]) {
+    const result = await post('setup', {password:'A72b9z'}, undefined, {...send,...change});
+    assert.equal(result.status,403,JSON.stringify(change));
+    assert.equal(result.cookie,undefined);
+  }
+  addresses.shift();
+  const result = await post('setup', {password:'A72b9z'}, undefined, send);
+  assert.equal(result.status,403);
+  assert.match(result.data.error, /协议、主机或端口/);
+});
+
 test('OpenVPN client proves direct reachability, then sets a six-character password through fnOS', async t => {
   const {get, status, post, probe} = await fixture(t);
   const shell = await get('');

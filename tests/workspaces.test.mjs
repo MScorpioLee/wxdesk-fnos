@@ -6,7 +6,7 @@ import {createServer, request} from 'node:http';
 import {join} from 'node:path';
 import test from 'node:test';
 import {createGateway} from '../fpk/app/gateway/server.mjs';
-import {workspaces} from '../fpk/app/gateway/workspaces.mjs';
+import {routeProgress, workspaces} from '../fpk/app/gateway/workspaces.mjs';
 
 const base = '/app/wxdesk/';
 const admin = {'X-Trim-Userid': '1001', 'X-Trim-Isadmin': 'true'};
@@ -25,6 +25,30 @@ class Control extends EventEmitter {
     this.emit('data', text.slice(7));
   }
 }
+
+test('control channels add only their own account ID to validated source and pause commands', t => {
+  const control = new Control();
+  const bus = routeProgress(control);
+  t.after(() => bus.close());
+  for (const id of [2, '00', '100', '1 ghcr', '2\npause']) assert.throws(() => bus.channel(id));
+  const primary = bus.channel('1'), extra = bus.channel('2');
+  for (const command of ['install 2\n', 'install 1 ghcr\n', 'install ghcr\npause\n', 'install hub\n\n',
+    'install registry\n', 'install hub ', 'pause hub\n', 'pause 2\n', 'install\r\n', ['install\n']]) {
+    extra.write(command);
+  }
+  assert.deepEqual(control.commands, []);
+  for (const c of [primary, extra]) {
+    c.write('install\n');
+    c.write('install ghcr\n');
+    c.write('install hub\n');
+    c.write('install system\n');
+    c.write('pause\n');
+  }
+  assert.deepEqual(control.commands, [
+    'install\n', 'install ghcr\n', 'install hub\n', 'install system\n', 'pause\n',
+    'install 2\n', 'install 2 ghcr\n', 'install 2 hub\n', 'install 2 system\n', 'pause 2\n'
+  ]);
+});
 
 function temporary(t) {
   // Keep the account-specific transport below Darwin's Unix socket path limit.
@@ -249,6 +273,10 @@ test('supervisor commands, split progress and memory samples stay with their own
     assert.ok(!('memoryBytes' in stale[1]));
   } finally { clock.mock.restore(); }
   assert.deepEqual(control.commands, ['install\n', 'install 2\n']);
+  control.report({profileId:'2', phase:'error', message:'下载中断'});
+  const retry = session(await nas('profiles/select', owner, {id:'2'}));
+  ok(await nas('environment', retry, {source:'ghcr'}));
+  assert.deepEqual(control.commands, ['install\n', 'install 2\n', 'install 2 ghcr\n']);
 });
 
 test('overlapping reservations are rechecked after ACL waits and survive restart', async t => {

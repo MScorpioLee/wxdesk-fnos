@@ -41,6 +41,23 @@ function managed(t, stateDir, storage = {available:true}) {
   return {channel, environment};
 }
 
+const invalidSources = [null, false, 1, {}, ['hub'], '', 'AUTO', 'hub ', 'ghcr\npause',
+  'ghcr.io', 'other', 'https://other.invalid/path', 'system 2'];
+
+test('only fixed image source choices enter the control channel; auto retains the old wire format', async t => {
+  const {environment, channel} = managed(t, await temporaryState(t));
+  for (const source of invalidSources) assert.equal(environment.install(source), false);
+  assert.equal(environment.phase, 'idle');
+  assert.deepEqual(channel.commands, []);
+  for (const source of ['auto', 'hub', 'ghcr', 'system']) {
+    assert.equal(environment.install(source), true);
+    assert.equal(environment.install('auto'), false);
+    channel.report({phase:'error'});
+  }
+  assert.equal(environment.install(), true);
+  assert.deepEqual(channel.commands, ['install\n','install hub\n','install ghcr\n','install system\n','install\n']);
+});
+
 test('first install waits for an explicit request and successful readiness before auto-resume', async t => {
   const stateDir = await temporaryState(t);
   const marker = join(stateDir, 'environment-installed');
@@ -181,7 +198,7 @@ function client(port) {
   };
 }
 
-test('only an unlocked administrator can submit one fixed install action; paired devices see progress', {timeout:15000}, async t => {
+test('only an unlocked administrator can choose an install source; paired devices see progress', {timeout:15000}, async t => {
   const stateDir = await temporaryState(t);
   const channel = new Channel();
   const storage = {available:false, start(){}, stop(){},
@@ -216,11 +233,13 @@ test('only an unlocked administrator can submit one fixed install action; paired
   assert.equal((await paired('api/redeem', {code})).status, 200);
   assert.equal((await status(paired)).environment.phase, 'idle');
   assert.equal((await install(paired)).status, 403);
+  assert.equal((await install(paired, {source:'ghcr'})).status, 403);
   for (const headers of [{'X-Trim-Userid':'1002'}, {'X-Trim-Isadmin':'false'},
     {'X-Wxdesk':'0'}, {Origin:'https://other.test'}, {'Content-Type':'text/plain'}]) {
     assert.equal((await install(admin, {}, headers)).status, 403);
   }
-  for (const body of [{image:'custom'}, {path:'/example'}, {action:'install'}, [], null]) {
+  for (const body of [{image:'custom'}, {path:'/example'}, {action:'install'}, [], null,
+    {source:'ghcr', image:'other'}, {source:'auto', profileId:'2'}, ...invalidSources.map(source => ({source}))]) {
     assert.equal((await install(admin, body)).status, 400);
   }
   assert.equal((await admin('api/environment')).status, 403);
@@ -241,6 +260,13 @@ test('only an unlocked administrator can submit one fixed install action; paired
   assert.equal((await install(paired)).status, 403);
   assert.equal((await install(admin)).status, 202);
   assert.deepEqual(channel.commands, ['install\n', 'install\n']);
+  for (const source of ['auto', 'hub', 'system', 'ghcr']) {
+    channel.report({phase:'error', message:'下载中断'});
+    assert.equal((await install(admin, {source})).status, 202);
+    assert.equal((await install(admin, {source:'hub'})).status, 409);
+  }
+  const commands = ['install\n','install\n','install\n','install hub\n','install system\n','install ghcr\n'];
+  assert.deepEqual(channel.commands, commands);
   channel.report({phase:'starting'});
   online = true;
   for (const requester of [admin, paired]) {
@@ -256,7 +282,7 @@ test('only an unlocked administrator can submit one fixed install action; paired
   channel.destroy();
   assert.equal((await status(admin)).environment.phase, 'error');
   assert.equal((await install(admin)).status, 409);
-  assert.deepEqual(channel.commands, ['install\n', 'install\n']);
+  assert.deepEqual(channel.commands, commands);
   assert.equal((await admin('api/lock-all', {})).status, 200);
   for (const requester of [admin, paired]) assert.equal((await status(requester)).environment, undefined);
 });

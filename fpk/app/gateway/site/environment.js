@@ -4,6 +4,10 @@ window.createWxEnvironment = function ({api, refresh}) {
   const get = id => document.getElementById('environment-' + id);
   const panel = document.getElementById('environment');
   const install = get('install');
+  const sourceRow = get('source-row');
+  const source = get('source');
+  const sources = new Set(['auto', 'hub', 'ghcr', 'system']);
+  const preference = 'wxdesk.environment.source';
   const progress = get('progress');
   const labels = {
     idle: '等待安装',
@@ -16,6 +20,14 @@ window.createWxEnvironment = function ({api, refresh}) {
   let phase = '';
   let paired = false;
   let request;
+  let restored = false;
+
+  // Store only the chosen route. If storage is unavailable, the select
+  // retains its value across polling, installation progress and retries.
+  source.addEventListener('change', () => {
+    if (source.disabled || paired || panel.hidden || !sources.has(source.value)) return;
+    try { localStorage.setItem(preference, source.value); } catch {}
+  });
 
   const measured = value => Number.isFinite(value) && value >= 0;
   function size(bytes) {
@@ -31,8 +43,15 @@ window.createWxEnvironment = function ({api, refresh}) {
 
   function updateButton() {
     const canStart = phase === 'idle' || phase === 'error';
-    install.hidden = paired || !canStart;
-    install.disabled = install.hidden || !!request;
+    sourceRow.hidden = install.hidden = paired || !canStart;
+    source.disabled = install.disabled = install.hidden || !!request;
+    if (!sourceRow.hidden && !restored) {
+      restored = true;
+      try {
+        const saved = localStorage.getItem(preference);
+        if (sources.has(saved)) source.value = saved;
+      } catch {}
+    }
     install.setAttribute('aria-busy', String(!!request));
     install.textContent = request ? '正在提交…' : phase === 'error' ? '重试安装' : '开始安装';
     get('note').textContent = paired && canStart
@@ -45,7 +64,7 @@ window.createWxEnvironment = function ({api, refresh}) {
     request?.abort();
     request = undefined;
     phase = '';
-    panel.hidden = install.hidden = install.disabled = true;
+    panel.hidden = sourceRow.hidden = source.disabled = install.hidden = install.disabled = true;
     for (const id of ['phase', 'percent', 'downloaded', 'total', 'speed', 'layers', 'message', 'error', 'note']) {
       get(id).textContent = '';
     }
@@ -99,12 +118,14 @@ window.createWxEnvironment = function ({api, refresh}) {
 
   install.addEventListener('click', async () => {
     if (paired || panel.hidden || install.disabled || request || !['idle', 'error'].includes(phase)) return;
+    const selected = source.value;
+    if (!sources.has(selected)) return;
     const controller = new AbortController();
     request = controller;
     get('error').textContent = '';
     updateButton();
     try {
-      await api('environment', {}, controller);
+      await api('environment', selected === 'auto' ? {} : {source: selected}, controller);
       if (request === controller) await refresh();
     } catch (error) {
       if (request !== controller) return;

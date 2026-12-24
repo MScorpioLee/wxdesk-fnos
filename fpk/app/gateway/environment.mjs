@@ -5,6 +5,8 @@ import {writeFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 
 const phases=new Set(['checking','downloading','extracting','starting','error']);
+const sources=new Set(['auto','hub','ghcr','system']);
+export const isImageSource=source=>sources.has(source);
 export function runtime({stateDir,storage,fd,channel}){
   if(!channel && !fd)return undefined;
   const control=channel??new Socket({fd:Number(fd),readable:true,writable:true});
@@ -59,12 +61,12 @@ export function runtime({stateDir,storage,fd,channel}){
       }catch{control.destroy();return}
     }
   });
-  function install(){
-    if(disconnected||running||!storage.available||!['idle','error'].includes(state.phase))return false;
+  function install(source='auto'){
+    if(!isImageSource(source)||disconnected||running||!storage.available||!['idle','error'].includes(state.phase))return false;
     resume=false;
     running=false;
     update({phase:'checking',message:'正在检查 Docker 和本地镜像…'});
-    control.write('install\n');
+    control.write(source==='auto'?'install\n':'install '+source+'\n');
     return true;
   }
   const timer=setInterval(()=>{

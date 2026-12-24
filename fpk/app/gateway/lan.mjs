@@ -4,15 +4,27 @@
 import {randomBytes} from 'node:crypto';
 import {privateV4} from './forwarding.mjs';
 
-export function restoreNativePort(h){
-  if(!h.host||h.host.includes(':'))return;
+export function restoreNativePort(h,localAddresses=[]){
+  if(!h.host)return;
   try{
     const page=new URL(h.origin||h.referer);
-    if(!['http:','https:'].includes(page.protocol)||page.hostname!==h.host||!page.port)return;
+    if(!['http:','https:'].includes(page.protocol)||page.username||page.password||
+        (page.hostname!==h.host&&page.host!==h.host))return;
+    const socket=h.upgrade?.toLowerCase()==='websocket';
+    const ref=h.referer&&new URL(h.referer);
     if(h.origin && (h.origin!==page.origin||
-        (h.upgrade?.toLowerCase()!=='websocket' && h['sec-fetch-site']!=='same-origin' &&
-          (!h.referer||new URL(h.referer).origin!==page.origin))))return;
-    if(h['x-forwarded-proto']&&page.protocol!==h['x-forwarded-proto']+':')return;
+        (!socket && h['sec-fetch-site']!=='same-origin' && ref?.origin!==page.origin)))return;
+    if(h['x-forwarded-proto']&&page.protocol!==h['x-forwarded-proto']+':'){
+      // The native TLS listener may proxy the last hop over HTTP. Only
+      // upgrade a confirmed private fnOS request to the stricter Secure
+      // session. Never reinterpret HTTP as a public HTTPS connection.
+      if(h['x-forwarded-proto']!=='http'||page.protocol!=='https:'||
+         !localAddresses.includes(page.hostname)||!privateV4(page.hostname)||
+         (h['sec-fetch-site']&&h['sec-fetch-site']!=='same-origin')||
+         (h['x-forwarded-host']&&![page.hostname,page.host].includes(h['x-forwarded-host']))||
+         h.via||(!socket&&!ref)||(ref&&(ref.origin!==page.origin||ref.username||ref.password)))return;
+      h['x-forwarded-proto']='https';
+    }
     h.host=page.host;
   }catch{}
 }

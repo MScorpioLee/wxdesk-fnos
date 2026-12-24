@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {openProfiles} from './profiles.mjs';
 import {createStorage} from './storage.mjs';
-import {runtime} from './environment.mjs';
+import {runtime,isImageSource} from './environment.mjs';
 
 // A single inherited control channel. The supervisor has no TCP listener.
 // Route updates by the supervisor's account ID, never by browser input.
@@ -35,12 +35,17 @@ export function routeProgress(control){
   return {
     close,
     channel(id){
-      if(!/^[1-9][0-9]?$/.test(id)||listeners.has(id))throw Error('Invalid profile');
+      if(typeof id!=='string'||!/^[1-9][0-9]?$/.test(id)||listeners.has(id))throw Error('Invalid profile');
       const events=new EventEmitter();
       events.setEncoding=()=>events;
       events.write=action=>{
-        if(!closed&&['install\n','pause\n'].includes(action))
-          control.write(id==='1'?action:action.trim()+' '+id+'\n');
+        if(closed||typeof action!=='string')return;
+        const command=/^(install|pause)(?: ([a-z]+))?\n$/.exec(action);
+        if(!command)return;
+        const [,verb,source='auto']=command;
+        if(!isImageSource(source)||(verb==='pause'&&command[2]))return;
+        // Account numbers come only from this channel, never the command.
+        control.write(verb+(id==='1'?'':' '+id)+(source==='auto'?'':' '+source)+'\n');
       };
       events.destroy=()=>listeners.delete(id);
       listeners.set(id,events);

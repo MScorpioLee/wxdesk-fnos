@@ -32,6 +32,20 @@ PROBE_INTERVAL = 8
 USAGE_INTERVAL = 16
 PREFIX = '/v1.41/containers/'
 INVALID_STORAGE = '存储授权或目录已变化，请在飞牛检查挂载和应用权限。'
+IMAGE_SOURCES = ('auto', 'hub', 'ghcr', 'system')
+
+
+def checked_source(source):
+    if type(source) is not str or source not in IMAGE_SOURCES:
+        raise ImageError('镜像源选项无效。')
+    return source
+
+
+def image_id(connect, publish, stopping, source):
+    # Keep the original three-argument downloader contract in automatic mode.
+    if checked_source(source) == 'auto':
+        return ensure_image(connect, publish, stopping)
+    return ensure_image(connect, publish, stopping, source)
 
 
 class LocalEngine(http.client.HTTPConnection):
@@ -226,12 +240,16 @@ def desktop(image, mounts, profile):
                            'LogConfig': {'Type': 'json-file', 'Config': {'max-size':'4m','max-file':'2'}}}}
 
 
-def launch(connect, publish, stopping, var, share, uid, profile='1', image_for=None, reserve=None):
+def launch(connect, publish, stopping, var, share, uid, profile='1', image_for=None, reserve=None, source='auto'):
+    checked_source(source)
     mounts = bindings(var, share, uid, profile)
     if reserve:
         reserve(profile, mounts)
     previous = managed(connect, profile, mounts)
-    image = image_for(publish, stopping) if image_for else ensure_image(connect, publish, stopping)
+    if image_for:
+        image = image_for(publish, stopping) if source == 'auto' else image_for(publish, stopping, source)
+    else:
+        image = image_id(connect, publish, stopping, source)
     if stopping():
         return None
     publish({'phase': 'starting', 'message': '正在准备存储挂载和微信桌面…'})
@@ -265,11 +283,14 @@ class SharedImage:
         self.lock = threading.Lock()
         self.active = None
 
-    def get(self, publish, stopping):
+    def get(self, publish, stopping, source='auto'):
+        checked_source(source)
         with self.lock:
             job = self.active
             if job is None or job.done.is_set() or job.cancelled.is_set():
-                job = self.active = Pull(self.connect)
+                # The source only selects a transport for this one digest.
+                # Later subscribers join the first pull without redirecting it.
+                job = self.active = Pull(self.connect, source)
                 job.listeners.add(publish)
                 threading.Thread(target=job.run, daemon=True).start()
             else:
@@ -292,8 +313,9 @@ class SharedImage:
 
 
 class Pull:
-    def __init__(self, connect):
+    def __init__(self, connect, source='auto'):
         self.connect = connect
+        self.source = checked_source(source)
         self.listeners = set()
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
@@ -308,7 +330,7 @@ class Pull:
 
     def run(self):
         try:
-            self.result = ensure_image(self.connect, self.broadcast, self.cancelled.is_set)
+            self.result = image_id(self.connect, self.broadcast, self.cancelled.is_set, self.source)
         except Exception as exc:
             self.error = exc
         finally:
@@ -322,16 +344,19 @@ class Account:
         self.supervisor = supervisor
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.source = 'auto'
         self.cancelled = threading.Event()
         self.cancelled.set()
         self.worker = threading.Thread(target=self.run, name='wxdesk-' + profile, daemon=True)
         self.worker.start()
 
-    def request(self, install):
+    def request(self, install, source='auto'):
+        checked_source(source)
         with self.lock:
             if not install:
                 self.cancelled.set()
             elif self.cancelled.is_set():
+                self.source = source
                 self.cancelled = threading.Event()
                 self.wake.set()
 
@@ -341,6 +366,7 @@ class Account:
             with self.lock:
                 self.wake.clear()
                 cancel = self.cancelled
+                source = self.source
             if host.closed.is_set():
                 return
             if cancel.is_set():
@@ -352,7 +378,7 @@ class Account:
             message = None
             try:
                 owner = launch(host.connect, publish, cancel.is_set, host.var, host.share, host.uid,
-                               self.profile, host.images.get, host.reserve)
+                               self.profile, host.images.get, host.reserve, source=source)
                 if owner and not cancel.is_set():
                     publish({'phase': 'starting', 'started': True, 'message': '微信容器已启动，正在等待桌面连接…'})
                 next_usage = 0
@@ -441,15 +467,18 @@ def supervise(conn, child, var, share, uid, connect=LocalEngine):
                     if len(pending) < 32:
                         pending.append(byte)
                     continue
-                action = re.fullmatch(rb'(install|pause)(?: ([1-9][0-9]?))?', bytes(pending))
+                action = re.fullmatch(rb'(install|pause)(?: ([1-9][0-9]?))?(?: ([a-z]+))?', bytes(pending))
                 pending.clear()
-                if not action:
+                if not action or (action[1] == b'pause' and action[3]):
+                    continue
+                source = (action[3] or b'auto').decode('ascii')
+                if source not in IMAGE_SOURCES:
                     continue
                 profile = (action[2] or b'1').decode('ascii')
                 if action[1] == b'install' and profile not in accounts:
                     accounts[profile] = Account(profile, host)
                 if profile in accounts:
-                    accounts[profile].request(action[1] == b'install')
+                    accounts[profile].request(action[1] == b'install', source)
     finally:
         host.closed.set()
         for account in accounts.values():

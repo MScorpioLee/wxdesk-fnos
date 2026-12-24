@@ -2,6 +2,7 @@
 // No third-party packages. This service does not parse chat content or store downloads.
 import http from 'node:http';
 import {lanChecks, restoreNativePort} from './lan.mjs';
+import {isImageSource} from './environment.mjs';
 import { privateV4 } from './forwarding.mjs';
 export {privateV4};
 import { randomBytes, timingSafeEqual, scrypt } from 'node:crypto';
@@ -18,6 +19,7 @@ const scryptOptions={N:131072,r:8,p:1,maxmem:192*1024*1024};
 const staticFiles=new Map([['','index.html'],['style.css','style.css'],['ui.js','ui.js'],['storage.js','storage.js'],['environment.js','environment.js'],['profiles.js','profiles.js'],['picker.js','picker.js']]);
 const types={'index.html':'text/html; charset=utf-8','ui.js':'text/javascript; charset=utf-8','storage.js':'text/javascript; charset=utf-8','environment.js':'text/javascript; charset=utf-8','profiles.js':'text/javascript; charset=utf-8','picker.js':'text/javascript; charset=utf-8','style.css':'text/css; charset=utf-8'};
 const lanError='仅在确认来源为局域网时允许 HTTP。请通过 HTTPS 登录飞牛后重新打开。';
+const originError='工作台地址与飞牛转发的协议、主机或端口不一致。请关闭工作台，从同一个飞牛 HTTPS 地址重新打开。';
 const security={
   'Cache-Control':'private, no-store, max-age=0',
   'Referrer-Policy':'same-origin','X-Frame-Options':'SAMEORIGIN','X-Content-Type-Options':'nosniff',
@@ -268,7 +270,8 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       return json(res,200,{setup:false,unlocked:false,allowHttp:false,forwardClient:false,
         lanCheck:check.challenge,forwardPort},{'Set-Cookie':check.cookie});
     }
-    if(proto==='invalid'||(proto==='http'&&!local))return fail(res,403,lanError);
+    if(proto==='invalid')return fail(res,403,originError);
+    if(proto==='http'&&!local)return fail(res,403,lanError);
     const active=currentSession(h);
     const desk=active?.desk??primary;
     const {storage,environment}=desk;
@@ -344,9 +347,11 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
       }
       if(url===api+'environment'){
         if(h[forward]||!session)return fail(res,403,'请在飞牛桌面解锁后安装微信环境。');
-        if(Object.keys(body).length)return fail(res,400,'安装请求不接受自定义参数。');
+        const source=Object.hasOwn(body,'source')?body.source:'auto';
+        if(!isImageSource(source)||Object.keys(body).some(key=>key!=='source'))
+          return fail(res,400,'请选择工作台提供的下载线路。');
         if(!available(desk))return fail(res,409,'请先完成存储设置。');
-        if(!environment||!environment.install())return fail(res,409,'请刷新查看当前安装进度。');
+        if(!environment||!environment.install(source))return fail(res,409,'请刷新查看当前安装进度。');
         return json(res,202,{ok:true});
       }
       if(url===api+'pair'){
@@ -438,7 +443,12 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   }
   function listener(tcp){
     const accept=req=>{
-      if(!tcp){restoreNativePort(req.headers);return true}
+      if(!tcp){
+        const h=req.headers;
+        const local=forwardMode==='auto'&&allowed(h)&&allowLanHttp(h);
+        restoreNativePort(h,local?forwardAddresses():[]);
+        return true;
+      }
       return forwardHeaders(req.headers,req.socket.remoteAddress,req.socket.localAddress,forwardMode,forwardPort);
     };
     const server=http.createServer({requestTimeout:600000,headersTimeout:15000},(req,res)=>{

@@ -12,6 +12,13 @@ from urllib.parse import urlencode
 
 
 IMAGE = "linuxserver/weixin@sha256:ea34aa80f04c4ca9849e42869ab23099c5bb2dad38009f11c07ad934a1175ab0"
+# Only an enum crosses the control socket. All references pin the same OCI
+# index; unqualified names use the NAS daemon's configured Docker Hub mirrors.
+_REFS = {"system": IMAGE, "hub": "registry-1.docker.io/" + IMAGE, "ghcr": "ghcr.io/" + IMAGE}
+_NAMES = {"system": "飞牛 Docker 设置", "hub": "Docker Hub 直连", "ghcr": "GitHub 容器仓库"}
+_AUTO = ("hub", "ghcr", "system")
+_START_WINDOW = 45
+_MIN_START_BYTES = 4 * 1024**2
 _ARCHES = {"amd64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 _SIZE = {"amd64": 1094106414, "arm64": 1068073431}
 _IMAGES = "/v1.41/images/"
@@ -29,6 +36,10 @@ class ImageError(Exception):
     """Only the fixed, local messages in this module may reach the UI."""
 
 
+class _RetrySource(ImageError):
+    """A registry problem. Never retry local validation, disk or permission errors."""
+
+
 def _check_stop(stopping):
     if stopping():
         raise ImageError(_STOPPED)
@@ -39,18 +50,27 @@ def _failure(status, data):
     text = str(data).lower()
     if "no space left" in text or "disk quota exceeded" in text:
         return ImageError("Docker 存储空间不足，请释放空间后重试。")
-    if status == 429 or "toomanyrequests" in text or "rate limit" in text:
-        return ImageError("镜像源限制了下载频率，请稍后重试。")
-    if "timeout" in text or "timed out" in text:
-        return ImageError(_TIMEOUT)
-    if "digest mismatch" in text or "checksum mismatch" in text:
+    if any(s in text for s in ("digest mismatch", "checksum mismatch", "verification failed", "invalid checksum")):
         return ImageError(_VERIFY)
+    if status in (401, 403) or any(s in text for s in (
+            "permission denied", "access denied", "unauthorized", "certificate", "x509:")):
+        return ImageError(_PULL_FAILED)
+    if status == 429 or "toomanyrequests" in text or "rate limit" in text:
+        return _RetrySource("镜像源限制了下载频率，请稍后重试。")
+    if "timeout" in text or "timed out" in text:
+        return _RetrySource(_TIMEOUT)
+    if status in (404, 502, 503, 504) or re.search(r"\beof\b", text) or any(s in text for s in (
+            "connection reset", "connection refused", "no such host", "network is unreachable",
+            "manifest unknown", "bad gateway", "service unavailable",
+            "no route to host", "gateway timeout", "temporary failure in name resolution")):
+        return _RetrySource(_PULL_FAILED)
     return ImageError(_PULL_FAILED)
 
 
-def _inspect(connect, arch):
+def _inspect(connect, arch, source):
+    reference = _REFS[source]
     with closing(connect(8)) as conn:
-        conn.request("GET", _IMAGES + IMAGE + "/json")
+        conn.request("GET", _IMAGES + reference + "/json")
         with closing(conn.getresponse()) as response:
             if response.status == 404:
                 return None
@@ -64,8 +84,9 @@ def _inspect(connect, arch):
         raise ImageError(_INVALID)
     digests = info.get("RepoDigests")
     image_id = info.get("Id")
+    prefixes = ("", "docker.io/", "index.docker.io/") if source == "system" else ("",)
     if (not isinstance(digests, list) or
-            not any(prefix + IMAGE in digests for prefix in ("", "docker.io/", "index.docker.io/")) or
+            not any(prefix + reference in digests for prefix in prefixes) or
             info.get("Os") != "linux" or info.get("Architecture") != arch or
             not isinstance(image_id, str) or not re.fullmatch("sha256:[0-9a-f]{64}", image_id)):
         raise ImageError(_VERIFY)
@@ -90,8 +111,9 @@ def _lines(response):
 
 
 class _Progress:
-    def __init__(self, arch, publish):
+    def __init__(self, arch, publish, label=""):
         self.publish = publish
+        self.label = label
         self.total = _SIZE[arch]
         self.layers = {}
         self.downloaded = self.speed = self.sample_bytes = 0
@@ -156,11 +178,11 @@ class _Progress:
         self.publish(dict(phase=phase, downloaded=self.downloaded, total=self.total,
                           speed=self.speed if phase == "downloading" and now - self.last_bytes < 3 else 0,
                           layersDone=sum(s[0] in ("Already exists", "Pull complete") for s in self.layers.values()),
-                          layersTotal=len(self.layers), message=message, stalled=stalled))
+                          layersTotal=len(self.layers), message=self.label + message, stalled=stalled))
 
 
-def _pull(connect, arch, progress, stopping):
-    name, digest = IMAGE.split("@")
+def _pull(connect, arch, progress, stopping, source, check_start):
+    name, digest = _REFS[source].split("@")
     path = _IMAGES + "create?" + urlencode({"fromImage": name, "tag": digest, "platform": "linux/" + arch})
     events = queue.Queue(maxsize=32)
     cancelled = threading.Event()
@@ -202,6 +224,7 @@ def _pull(connect, arch, progress, stopping):
 
     reader = threading.Thread(target=read_stream, name="wximage-read", daemon=True)
     reader.start()
+    started = time.monotonic()
     next_report = 0
     try:
         while True:
@@ -221,42 +244,66 @@ def _pull(connect, arch, progress, stopping):
             if now >= next_report or progress.phase != before:
                 progress.report()
                 next_report = now + 0.5
+            # Switch a slow first route only near the start. Do not throw away
+            # a substantial transfer, or interrupt extraction of cached layers.
+            if progress.downloaded >= _MIN_START_BYTES or progress.phase == "extracting":
+                check_start = False
+            if check_start and now - started >= _START_WINDOW:
+                complete = ("Pull complete", "Already exists", "Download complete")
+                if not progress.layers or any(s[0] not in complete for s in progress.layers.values()):
+                    raise _RetrySource("当前线路下载过慢。")
             if now - progress.last_change >= _PULL_TIMEOUT:
-                raise ImageError(_TIMEOUT)
+                raise _RetrySource(_TIMEOUT)
     finally:
         cancelled.set()
         if reader.is_alive():
             with suppress(OSError, AttributeError):
                 active_socket.shutdown(socket.SHUT_RDWR)
             reader.join(timeout=1)
+            if reader.is_alive() and not stopping():
+                raise ImageError(_TIMEOUT)
 
 
-def ensure_image(connect, publish, stopping):
-    """Return a verified local image ID. Only an inspect 404 permits a pull."""
+def ensure_image(connect, publish, stopping, source="auto"):
+    """Use a verified local image from any known source before network I/O."""
     try:
         _check_stop(stopping)
+        if not isinstance(source, str) or source not in ("auto", *_REFS):
+            raise ImageError("不支持此下载线路。")
         arch = _ARCHES.get(platform.machine().lower())
         if not arch:
             raise ImageError("此微信镜像只支持 x86-64 和 ARM64 设备。")
         progress = _Progress(arch, publish)
         progress.report()
         _check_stop(stopping)
-        image_id = _inspect(connect, arch)
-        _check_stop(stopping)
-        if image_id is None:
+        for cached in _REFS:
+            image_id = _inspect(connect, arch, cached)
+            _check_stop(stopping)
+            if image_id is not None:
+                return image_id
+        routes = _AUTO if source == "auto" else (source,)
+        for index, route in enumerate(routes):
+            _check_stop(stopping)
+            label = ("已切换至" if index else "") + _NAMES[route] + " · "
+            progress = _Progress(arch, publish, label)
             progress.phase = "downloading"
-            progress.last_change = progress.sample = time.monotonic()
             progress.report()
             _check_stop(stopping)
-            _pull(connect, arch, progress, stopping)
+            try:
+                _pull(connect, arch, progress, stopping, route, source == "auto" and index == 0)
+            except (_RetrySource, TimeoutError):
+                _check_stop(stopping)
+                if index == len(routes) - 1:
+                    raise
+                continue
             _check_stop(stopping)
             progress.report("checking")
             _check_stop(stopping)
-            image_id = _inspect(connect, arch)
+            image_id = _inspect(connect, arch, route)
             _check_stop(stopping)
             if image_id is None:
                 raise ImageError(_VERIFY)
-        return image_id
+            return image_id
     except ImageError:
         raise
     except TimeoutError:

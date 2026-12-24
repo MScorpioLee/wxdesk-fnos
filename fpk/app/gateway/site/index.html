@@ -220,7 +220,7 @@
               <p>在 NAS 上运行微信</p>
             </div>
           </div>
-          <p id="environment-intro">首次安装需下载约 1.1 GB 的镜像。请确认飞牛已安装并启动 Docker，且 NAS 可以联网。</p>
+          <p id="environment-intro">多个微信账号共用同一镜像，优先使用 NAS 缓存。首次下载约 1.1 GB，请先在飞牛上启动 Docker。</p>
           <div class="environment-details">
             <div class="environment-line">
               <h3 id="environment-phase" role="status"></h3>
@@ -237,6 +237,15 @@
           </div>
           <p id="environment-stalled" role="status" hidden>当前步骤耗时较长。请检查 NAS 的网络连接、Docker 服务和可用空间。</p>
           <p id="environment-error" role="alert"></p>
+          <div id="environment-source-row" hidden>
+            <label for="environment-source">下载线路</label>
+            <select id="environment-source" disabled>
+              <option value="auto" selected>自动选择</option>
+              <option value="hub">Docker Hub 直连</option>
+              <option value="ghcr">GitHub 容器仓库</option>
+              <option value="system">飞牛 Docker 设置</option>
+            </select>
+          </div>
           <button id="environment-install" class="primary" type="button" hidden>开始安装</button>
           <p id="environment-note"></p>
         </div>
