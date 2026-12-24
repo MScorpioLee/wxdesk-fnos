@@ -119,6 +119,10 @@ def managed(connect, profile, mounts, key=None):
         if (mount.get('Type') != 'bind' or
                 wanted.pop(dest, None) != (mount.get('Source'), readonly)):
             raise ImageError('微信容器的挂载来源与当前账号不符，已停止操作。')
+    # Only the additional read-only helper may be absent on a 0.2.10 desktop
+    # being retired. Keep all profile, transport and credential checks intact.
+    if not labels.get('org.wxdesk.clipboard') and wanted.get('/opt/wxdesk-clipboard.py') == (str(CMD / 'wxclipboard.py'), True):
+        wanted.pop('/opt/wxdesk-clipboard.py')
     if wanted:
         raise ImageError('微信容器的挂载不完整，已停止操作。')
     valid_id(info.get('Id'))
@@ -224,6 +228,7 @@ def bindings(var, share, uid, profile):
     root = account_dir(var, profile)
     return ((CMD / 'weixin-start.sh', '/opt/wxdesk-start.sh', True),
             (CMD / 'mounts.sh', '/opt/wxdesk-mounts.sh', True),
+            (CMD / 'wxclipboard.py', '/opt/wxdesk-clipboard.py', True),
             (root / 'internal', '/run-wxdesk', True),
             (root / 'transport', '/wxdesk-transport', False),
             (home, '/config', False), (box, '/exchange', False))
@@ -232,7 +237,7 @@ def bindings(var, share, uid, profile):
 def desktop(image, mounts, profile):
     binds = [{'Type': 'bind', 'Source': str(src), 'Target': dest, 'ReadOnly': ro}
              for src, dest, ro in mounts]
-    return {'Image': image, 'Labels': {LABEL: '1', PROFILE: profile},
+    return {'Image': image, 'Labels': {LABEL: '1', PROFILE: profile, 'org.wxdesk.clipboard': '1'},
             'Entrypoint': ['/bin/bash', '/opt/wxdesk-start.sh'], 'Cmd': [],
             'Env': json.loads((CMD / 'desktop.json').read_text(encoding='utf8')),
             'HostConfig': {'Mounts': binds, 'Init': False, 'ShmSize': 1024**3,

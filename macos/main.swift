@@ -34,6 +34,7 @@ import Network
     #endif
 
     func applicationDidFinishLaunching(_ note:Notification){
+        DeskWebView.cleanupCopiedFiles()
         menu()
         login.edited={ [weak self] in self?.stopRetry() }
         NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(woke(_:)),
@@ -93,8 +94,10 @@ import Network
         }
         let recover=work.addItem(withTitle:"找回微信窗口",action:#selector(restoreChat),keyEquivalent:"R")
         recover.target=self
-        let copyRemote=work.addItem(withTitle:"取回微信剪贴板文字",action:#selector(pullClipboard),keyEquivalent:"C")
+        let copyRemote=work.addItem(withTitle:"取回微信剪贴板内容",action:#selector(pullClipboard),keyEquivalent:"C")
         copyRemote.target=self
+        work.addItem(withTitle:"选择已挂载的附件目录…",action:#selector(selectMountedFolder),keyEquivalent:"").target=self
+        work.addItem(withTitle:"取消附件目录关联",action:#selector(forgetMountedFolder),keyEquivalent:"").target=self
         let shot=work.addItem(withTitle:"截取微信画面",action:#selector(captureChat),keyEquivalent:"a")
         shot.keyEquivalentModifierMask=[.control,.command]
         shot.target=self
@@ -119,7 +122,10 @@ import Network
         NSApp.windowsMenu=win;NSApp.mainMenu=bar
     }
     func validateMenuItem(_ menuItem:NSMenuItem)->Bool {
-        web != nil && pendingEntry == nil
+        if menuItem.action == #selector(forgetMountedFolder) {
+            return (web as? DeskWebView)?.mounted.configured == true
+        }
+        return web != nil && pendingEntry == nil
     }
     @objc private func toggleScreen(){
         if web != nil && pendingEntry == nil && !changingFullScreen {window.toggleFullScreen(nil)}
@@ -396,6 +402,7 @@ import Network
         config.userContentController.addUserScript(WKUserScript(source:ChatClipboard.script,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
         let view=DeskWebView(frame:.zero,configuration:config)
         view.clipboard=clip
+        view.mounted.configure(grant)
         view.autoresizingMask=[.width,.height]
         view.navigationDelegate=self;view.uiDelegate=self
         view.allowsBackForwardNavigationGestures=false
@@ -440,6 +447,7 @@ import Network
         renewal=nil
         device=nil
         needsPage=false
+        (web as? DeskWebView)?.localPreview.close()
         endpoint=nil;self.web=nil
         web.configuration.userContentController.removeScriptMessageHandler(forName:"wxdeskDevice")
         web.configuration.userContentController.removeScriptMessageHandler(forName:"wxdeskDisplayMode")
@@ -468,6 +476,7 @@ import Network
         network.cancel()
         joining?.cancel()
         guard let endpoint,let web,!quitting else{return .terminateNow}
+        (web as? DeskWebView)?.localPreview.close()
         quitting=true
         Task {await self.endSession(web,endpoint);sender.reply(toApplicationShouldTerminate:true)}
         return .terminateLater

@@ -27,6 +27,15 @@ for wrapper in /opt/weixin/RadiumWMPF/runtime/WeChatAppEx /usr/bin/chromium; do
   sed -i 's/ --no-sandbox / /g; s/ --test-type / /g; s/ --password-store=basic / /g' "$wrapper"
   if grep -q -- '--no-sandbox' "$wrapper"; then exit 1; fi
 done
+# A per-account local socket. No imported credentials or root privileges.
+(
+  while true; do
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/config LC_ALL=C.UTF-8 \
+      /usr/bin/setpriv --reuid="$PUID" --regid="$PGID" --clear-groups --no-new-privs \
+      /usr/bin/python3 -I -S -B /opt/wxdesk-clipboard.py || true
+    sleep 12
+  done
+) </dev/null >/dev/null 2>&1 &
 # If the grant is revoked, stop the isolated init process gracefully.
 # This script runs only as PID 1 inside the app's private PID namespace.
 expected_profile=$profile_id

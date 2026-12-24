@@ -11,6 +11,10 @@ trap cleanup_fixture EXIT
 flags=(-swift-version 5 -j 1 -target arm64-apple-macosx13.0 -warnings-as-errors)
 xcrun swiftc "${flags[@]}" macos/Endpoint.swift tests/EndpointTests.swift -o "$tmp/addresses"
 "$tmp/addresses"
+xcrun swiftc "${flags[@]}" macos/ClipboardImage.swift tests/ClipboardImageTests.swift -o "$tmp/clipimages"
+"$tmp/clipimages"
+xcrun swiftc "${flags[@]}" -D WXDESK_MOUNT_TEST macos/MountedAttachments.swift tests/MountedAttachmentTests.swift -o "$tmp/mounted"
+"$tmp/mounted"
 mkdir -p "$tmp/Device.app/Contents/MacOS"
 cp macos/Info.plist "$tmp/Device.app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string local.wxdesk.devicefixture "$tmp/Device.app/Contents/Info.plist"

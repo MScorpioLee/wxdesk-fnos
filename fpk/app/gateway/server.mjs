@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import { createExchange } from './exchange.mjs';
+import { createClipboardRelay, clipboardBody } from './clipboard.mjs';
 import { createDevices, deviceOrigin, DeviceError } from './devices.mjs';
 import { storageMessage } from './storage.mjs';
 import { join } from 'node:path';
@@ -60,7 +61,7 @@ function protocol(h){
   if(h.referer?.startsWith('https://'+h.host+'/'))return 'https';
   return '';
 }
-async function parseBody(req){
+async function parseBody(req,decode=JSON.parse){
   let data='',n=0;
   req.setEncoding('utf8');
   for await (const chunk of req){
@@ -68,7 +69,7 @@ async function parseBody(req){
     if(n>4096)throw Error('invalid body');
     data+=chunk;
   }
-  const obj=JSON.parse(data);
+  const obj=decode(data);
   if(!obj || typeof obj!=='object' || Array.isArray(obj))throw Error('invalid body');
   return obj;
 }
@@ -114,6 +115,7 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
   const lan=lanChecks(()=>forwardMode==='auto'?forwardAddresses():[],forwardPort,base);
   const httpOK=h=>allowLanHttp(h)||(!h[forward]&&lan.verified(h));
   const fixedExchange=shareRoot?createExchange(shareRoot,exchangeFolder):null;
+  const clipboard=createClipboardRelay();
   // Production connects to a single private socket. The loopback option supports the
   // standalone test harness only. Never use it as a fallback for a missing socket.
   const primary=profiles?.items.get('1')??{id:'1',name:'微信 1',storage:defaultStorage,environment:defaultEnvironment,upstreamSocket,internalPassword};
@@ -350,12 +352,25 @@ export async function createGateway({stateDir,storage:defaultStorage,environment
     if(url.startsWith(api)){
       if(method!=='POST'||!h.origin||!proto||h['x-wxdesk']!=='1'||!/^application\/json(?:\s*;|$)/i.test(h['content-type']||''))
         return fail(res,403,'请求来源无效，请在飞牛窗口内重试。');
+      const copiedFile=url===api+'clipboard/file';
+      if(copiedFile&&!active)return fail(res,401,'请重新解锁。');
+      if(copiedFile&&('content-encoding' in h||req.headersDistinct?.['content-type']?.length>1||
+          !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(h['content-type'])))
+        return fail(res,400,'请求格式错误。');
       const epoch=generation;
       let body;
-      try{body=await parseBody(req)}catch{return fail(res,400,'请求格式错误。')}
+      try{body=await parseBody(req,copiedFile?clipboardBody:JSON.parse)}catch{return fail(res,400,'请求格式错误。')}
       const trustedLogin=url===api+'device-challenge'||url===api+'device-login';
       if(epoch!==generation)return fail(res,trustedLogin?409:401,'工作台已锁定，请重试。');
       const session=currentSession(h);
+      if(copiedFile){
+        if(session!==active)return fail(res,401,'请重新解锁。');
+        if(!available(desk)||(!storage&&!fixedExchange))return fail(res,503,'文件暂不可用。');
+        return clipboard(res,desk,body.fingerprint,{
+          signal:session.controller.signal,isActive:()=>currentSession(h)===session&&available(desk),
+          fail:status=>fail(res,status,'无法取回文件，请重新复制后再试。')
+        });
+      }
       if(trustedLogin){
         if(!deviceAuth)return fail(res,403,'受信任设备仅支持 HTTPS 转发地址。');
         if(url===api+'device-challenge'){

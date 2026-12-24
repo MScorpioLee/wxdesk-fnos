@@ -73,8 +73,135 @@ import WebKit
             self.restored && !window.isMiniaturized && window.isVisible && sameWindow()
         }
     }
+    func testFileTransfers(_ desktop:DeskWebView,root:URL) async {
+        guard let server=desktop.server,let clip=desktop.clipboard,clip.board.name != .general,
+              let link=try? await desktop.evaluateJavaScript("document.querySelector('#file-list a[download]').href") as? String,
+              let attachment=DeskAttachment(link,server:server),attachment.fingerprint==nil,
+              attachment.name=="测试附件.txt" else{fail("file fixture or isolated board")}
+        let board=clip.board,fm=FileManager.default
+        func urls()->[URL]{
+            let items=board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [NSURL]
+            return (items ?? []).map{$0 as URL}
+        }
+        let exchange=Data("wxdesk-test".utf8),chat=Data("wxdesk-chat-file".utf8)
+        let didCopy=await desktop.copyToMac([attachment])
+        guard didCopy,urls().count==1,let copy=urls().first,
+              copy.isFileURL,copy.lastPathComponent==attachment.name,copy.query==nil,
+              (try? Data(contentsOf:copy))==exchange else{fail("GET exchange file URL and bytes")}
+        let folder=copy.deletingLastPathComponent(),cache=folder.deletingLastPathComponent()
+        guard UUID(uuidString:folder.lastPathComponent) != nil,cache.lastPathComponent.hasPrefix("wxdesk-test-"),
+              UUID(uuidString:String(cache.lastPathComponent.dropFirst("wxdesk-test-".count))) != nil,
+              cache.deletingLastPathComponent().resolvingSymlinksInPath().path==fm.temporaryDirectory.resolvingSymlinksInPath().path,
+              let mode=try? fm.attributesOfItem(atPath:folder.path)[.posixPermissions] as? Int,mode==0o700,
+              let fileMode=try? fm.attributesOfItem(atPath:copy.path)[.posixPermissions] as? Int,fileMode==0o600
+        else{fail("private copy staging")}
+        defer {board.clearContents();try? fm.removeItem(at:cache)}
+        print("OK authenticated GET to a 0600 local file on an isolated pasteboard")
+
+        let prefix="file:///config/xwechat_files/wxid_fixture/msg/"
+        let path=prefix+"file/2026-12/%E8%81%8A%E5%A4%A9%E9%99%84%E4%BB%B6%2001.txt"
+        let digest="c32b6313bab783f316af9b5c1b8de55d68413362d7211f2117490f19b6cf19e6"
+        func parse(_ uri:String)->DeskAttachment? { DeskAttachment(clipboardURI:uri,server:server) }
+        guard let privateFile=parse(path),privateFile.name=="聊天附件 01.txt",privateFile.fingerprint==digest,
+              privateFile.url.absoluteString==server.origin+"/app/wxdesk/api/clipboard/file",
+              let forged=parse(prefix+"file/2026-12/other.txt"),parse(prefix+"video/2026-12/sample.mp4") != nil,
+              let decomposed=parse(prefix+"file/e%CC%81.txt"),let composed=parse(prefix+"file/%C3%A9.txt"),
+              composed.fingerprint != decomposed.fingerprint else{fail("chat URI digest")}
+        for value in ["file:///tmp/x","file://host/config/xwechat_files/user/msg/file/x",path+"?a=b",path+"#x",
+                      "file:///config/xwechat_files/%2E%2E/msg/file/x",prefix+"file/2026-13/x",
+                      prefix+"file/2026-12/sub/x",prefix+"file/%2E%2E",prefix+"file/%252e%252e",
+                      prefix+"file/%2Fetc",prefix+"file/%5cx",prefix+"file/%00",prefix+"file/%ff"] {
+            if parse(value) != nil {fail("unsafe chat file URI")}
+        }
+        do {
+            let (request,config)=try await AttachmentPromise(privateFile,view:desktop).request()
+            guard request.httpMethod=="POST",request.url==privateFile.url,config.httpCookieStorage==nil,
+                  request.value(forHTTPHeaderField:"X-Wxdesk")=="1",request.value(forHTTPHeaderField:"Origin")==server.origin,
+                  request.value(forHTTPHeaderField:"Content-Type")=="application/json",
+                  let payload=request.httpBody,try JSONSerialization.jsonObject(with:payload) as? [String:String]==["fingerprint":digest]
+            else{fail("fingerprint-only POST request")}
+            guard await desktop.copyToMac([privateFile]),urls().count==1,let local=urls().first,
+                  local.lastPathComponent==privateFile.name,try Data(contentsOf:local)==chat else{fail("POST chat clipboard bytes")}
+            let revision=board.changeCount
+            let saved=root.appendingPathComponent("chat-save.txt")
+            try await desktop.saveToMac(privateFile,to:saved)
+            guard try Data(contentsOf:saved)==chat,board.changeCount==revision else{fail("standalone download")}
+            do {try await desktop.saveToMac(attachment,to:saved);fail("overwrote existing file")} catch {}
+            guard try Data(contentsOf:saved)==chat else{fail("existing file changed")}
+            let refused=root.appendingPathComponent("chat-denied.txt")
+            do {try await desktop.saveToMac(forged,to:refused);fail("forged chat download")} catch {}
+            guard !fm.fileExists(atPath:refused.path),!(await desktop.copyToMac([attachment,forged])),
+                  !(await desktop.copyToMac([attachment,attachment])),board.changeCount==revision
+            else{fail("partially published clipboard batch")}
+            guard await desktop.copyToMac([attachment,privateFile]),urls().map({$0.lastPathComponent})==[attachment.name,privateFile.name],
+                  try urls().map({try Data(contentsOf:$0)})==[exchange,chat] else{fail("mixed GET and POST")}
+        } catch {fail("chat file transfer")}
+        print("OK fingerprint-only chat attachment, download, no overwrite, forged and partial batch rejection")
+
+        // The smoke app stays in the background. Exercise the same stale-view
+        // check without taking focus from the person running the test.
+        let owner=desktop.deskApp,revision=board.changeCount
+        desktop.deskApp=nil
+        let stale=await desktop.copyToMac([attachment])
+        desktop.deskApp=owner
+        guard !stale,board.changeCount==revision else{fail("detached view copy")}
+        for changeBoard in [false,true] {
+            let task=Task { await desktop.copyToMac([attachment]) }
+            for _ in 0..<100 where !desktop.copyingFiles {await Task.yield()}
+            guard desktop.copyingFiles else{fail("missing in-flight transfer")}
+            if changeBoard {board.clearContents();board.setString("newer",forType:.string)}
+            else {clip.cancel()}
+            let current=board.changeCount
+            guard !(await task.value),board.changeCount==current else{fail("stale copy replaced newer input")}
+        }
+        print("OK detached view, superseded gesture and independent pasteboard change rejected")
+    }
+    private func testMountedClipboard(_ view:DeskWebView) async {
+        guard let server=view.server,let clip=view.clipboard else{fail("missing mounted test desktop")}
+        let uri="file:///config/xwechat_files/wxid_fixture/msg/file/2026-12/%E8%81%8A%E5%A4%A9%E9%99%84%E4%BB%B6%2001.txt"
+        let bytes=Data("wxdesk-chat-file".utf8)
+        let base=root.appendingPathComponent("mock-mount",isDirectory:true)
+        let month=base.appendingPathComponent("2026-12",isDirectory:true)
+        let file=month.appendingPathComponent("聊天附件 01.txt")
+        do {
+            try FileManager.default.createDirectory(at:month,withIntermediateDirectories:true)
+            try bytes.write(to:file)
+            guard let folder=MountedFolder(root:base,allowLocalForTesting:true),
+                  let item=DeskAttachment(clipboardURI:uri,server:server),!view.mounted.configured
+            else{fail("mount fixture")}
+            view.mounted.fixture(folder)
+            guard await view.mounted.verifiedURL(uri,file:item,view:view)?.path==file.path else{fail("paired authorization for mounted file")}
+            func fetch() {
+                clip.copyFromChat(view,readOnly:true)
+                view.callAsyncJavaScript("testFrame.testPreview(uri);return true",
+                    arguments:["uri":uri],in:nil,in:.page,completionHandler:nil)
+            }
+            func selected()->URL? {
+                let urls=clip.board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [NSURL]
+                return urls?.first as URL?
+            }
+            fetch()
+            await wait("clipboard points to matching mounted file without staging a copy"){
+                selected()?.path==file.path
+            }
+            try Data(repeating:65,count:bytes.count).write(to:file)
+            guard await view.mounted.verifiedURL(uri,file:item,view:view)==nil else{fail("wrong mounted content accepted")}
+            fetch()
+            await wait("same-size wrong file falls back to authenticated transfer"){
+                guard let url=selected(),url.path != file.path else{return false}
+                return (try? Data(contentsOf:url))==bytes
+            }
+            try FileManager.default.moveItem(at:base,to:root.appendingPathComponent("disconnected"))
+            guard await view.mounted.verifiedURL(uri,file:item,view:view)==nil else{fail("stale mount")}
+            view.mounted.clear()
+            guard !view.mounted.configured else{fail("forget folder")}
+            print("OK disconnected share and forget action")
+        }catch{fail("mounted clipboard")}
+    }
+
     func run(_ app:DeskApp) async {
         await wait("entry window visible"){app.window.isVisible && app.window.contentView===app.login}
+        app.window.title="工作台本机测试"
         capture(app.login,"entry.png")
         guard let bytes=try? Data(contentsOf:root.appendingPathComponent("config.json")),
               let config=(try? JSONSerialization.jsonObject(with:bytes)) as? [String:String],
@@ -123,13 +250,23 @@ import WebKit
             return app.web != nil
         }
         guard let view=app.web else{fail("missing view")}
+        // A fully occluded WKWebView pauses the stream before it can load.
+        if ProcessInfo.processInfo.environment["WXDESK_VISIBLE_TEST"]=="1" {
+            app.window.level = .floating
+            app.window.collectionBehavior.insert(.moveToActiveSpace)
+            app.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps:true)
+        }else{
+            app.window.orderFrontRegardless()
+        }
         guard !view.configuration.websiteDataStore.isPersistent else {fail("persistent storage")}
         guard app.rememberedOrigin == (try? Endpoint(url))?.origin else {fail("saved server")}
         func js(_ expression:String)async->Bool{
             (try? await view.evaluateJavaScript(expression)) as? Bool == true
         }
         await wait("private WebKit + embedded desktop"){
-            await js("Boolean(document.querySelector('#workspace:not([hidden]) #screen iframe')?.contentDocument?.getElementById('mock-screen'))")
+            if !app.window.occlusionState.contains(.visible) {app.window.orderFrontRegardless()}
+            return await js("Boolean(document.querySelector('#workspace:not([hidden]) #screen iframe')?.contentDocument?.getElementById('mock-screen'))")
         }
         await wait("Mac and owner both signed in, owner-only controls hidden"){
             await js("document.querySelector('#session-number')?.textContent==='2' && document.getElementById('pair').hidden && document.getElementById('lock-all').hidden")
@@ -226,6 +363,7 @@ import WebKit
             do {try await desktop.testDrop(to:promised);fail("promise overwrite")} catch {}
             print("OK promised download, origin, path and no-overwrite checks")
         } catch {print(error.localizedDescription);fail("promise write")}
+        await testFileTransfers(desktop,root:root)
         _=await js("document.querySelector('#file-list a[download]').click(); true")
         await wait("download delegate + byte check"){(try? Data(contentsOf:self.destination))==Data("wxdesk-test".utf8)}
         do {try Data("send-check".utf8).write(to:upload,options:.withoutOverwriting)} catch {fail("test upload")}
@@ -302,6 +440,133 @@ import WebKit
         await wait("explicit text paste without Enter"){
             await js("testFrame.sent[0]?.startsWith('cw,') && testFrame.sent.slice(1).join(' ')==='kd,65507 kd,118 ku,118 ku,65507'")
         }
+        guard await js("""
+          (() => {
+            const w=testFrame, canvas=w.document.querySelector('#videoCanvas');
+            w.selkiesTransport=new w.EventTarget();
+            w.mockWire=data=>w.selkiesTransport.dispatchEvent(new w.MessageEvent('message',{data}));
+            w.png=canvas.toDataURL('image/png').split(',')[1];
+            w.single='clipboard_binary,image/png,'+w.png;
+            return true;
+          })()
+        """) else {fail("fake clipboard transport")}
+        let original=clip.board.changeCount
+        _=await js("testFrame.mockWire(testFrame.single);true")
+        try? await Task.sleep(nanoseconds:90_000_000)
+        guard clip.board.changeCount==original else{fail("unsolicited remote image")}
+        clip.copyFromChat(desktop,readOnly:true)
+        _=await js("testFrame.mockWire('clipboard_secret');testFrame.mockWire(testFrame.single);true")
+        try? await Task.sleep(nanoseconds:120_000_000)
+        guard clip.board.changeCount==original else{fail("secret image")}
+        clip.copyFromChat(desktop,readOnly:true)
+        _=await js("testFrame.mockWire('clipboard_reply,cr');testFrame.mockWire(testFrame.single);true")
+        await wait("manual remote PNG on isolated pasteboard"){
+            guard let raw=clip.board.data(forType:.png),let image=NSBitmapImageRep(data:raw) else{return false}
+            return image.pixelsWide==320 && image.pixelsHigh==240
+        }
+        guard let png=clip.board.data(forType:.png),
+              ClipboardImage.png(mime:"image/jpeg",data:png)==nil,
+              ClipboardImage.png(mime:"image/png",data:png.dropLast())==nil else{fail("spoofed or partial image")}
+        let before=clip.board.changeCount
+        clip.copyFromChat(desktop)
+        _=await js("testFrame.mockWire('clipboard_start,image/png,20');testFrame.mockWire('clipboard_data,YWJj');testFrame.mockWire('clipboard_finish');true")
+        try? await Task.sleep(nanoseconds:160_000_000)
+        guard clip.board.changeCount==before else{fail("bad chunk length")}
+        _=await js("testFrame.selkiesTransport=new testFrame.EventTarget();true")
+        clip.copyFromChat(desktop)
+        _=await js("""
+          (() => {
+            const w=testFrame;
+            w.mockWire('clipboard_start,image/png,'+atob(w.png).length);
+            w.mockWire('clipboard_data,'+w.png.slice(0,128));
+            w.mockWire('clipboard_data,'+w.png.slice(128));
+            w.mockWire('clipboard_finish');
+            return true;
+          })()
+        """)
+        await wait("reconnected socket + split image on pasteboard"){
+            clip.board.changeCount != before && clip.board.data(forType:.png) != nil
+        }
+        // A synthetic Qt-style clipboard bitmap, advertised by the remote desktop as PNG.
+        let beforeBitmap=clip.board.changeCount
+        clip.copyFromChat(desktop,readOnly:true)
+        guard await js("""
+          (() => {
+            const w=testFrame, bytes=new Uint8Array(54+796*1052*3), header=new DataView(bytes.buffer);
+            header.setUint16(0,0x4d42,true);
+            for (const [i,n] of [[2,bytes.length],[10,54],[14,40],[18,796],[22,1052],[34,bytes.length-54]])
+                header.setUint32(i,n,true);
+            header.setUint16(26,1,true);header.setUint16(28,24,true);
+            bytes[54]=255;
+            w.mockWire('clipboard_start,image/png,'+bytes.length);
+            for(let i=0;i<bytes.length;i+=16383)
+                w.mockWire('clipboard_data,'+btoa(String.fromCharCode(...bytes.subarray(i,i+16383))));
+            w.mockWire('clipboard_finish');
+            return true;
+          })()
+        """) else{fail("clipboard bitmap fixture")}
+        await wait("154 chunks of BMP announced as PNG normalized onto isolated pasteboard"){
+            guard clip.board.changeCount != beforeBitmap,let raw=clip.board.data(forType:.png),
+                  let image=NSBitmapImageRep(data:raw) else{return false}
+            return image.pixelsWide==796 && image.pixelsHigh==1052 && raw.starts(with:[137,80,78,71])
+        }
+        guard let window=app.window as? ChatWindow else{fail("native window")}
+        func requestDownload(_ action:String="下载到本机…"){
+            clip.contextClick()
+            window.offerDownload(desktop,at:NSPoint(x:350,y:310))
+            guard let button=desktop.subviews.compactMap({$0 as? NSButton}).first(where:{$0.title==action}),
+                  let parent=desktop.superview,desktop.hitTest(parent.convert(NSPoint(x:button.frame.midX,y:button.frame.midY),from:desktop))===button
+            else{fail("right click button")}
+            button.performClick(nil)
+            // Deliver only to the synthetic app window, never via system input.
+            // A WebKit pointerdown must open the receive window without any
+            // programmatic copy shortcut or injected click in the iframe.
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                guard let event=NSEvent.mouseEvent(with:type,location:NSPoint(x:window.frame.width/2,y:window.frame.height/2),
+                    modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                    windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)
+                else{fail("fixture mouse event")}
+                window.sendEvent(event)
+            }
+        }
+        let downloadRevision=clip.board.changeCount
+        _=await js("""
+            testFrame.sent=[];
+            testFrame.trustedClicks=0;
+            testFrame.addEventListener('pointerdown',e=>{
+                if(e.isTrusted && e.button===0){
+                    testFrame.trustedClicks++;
+                    if(testFrame.wantPNG)testFrame.mockWire(testFrame.single);
+                    else testFrame.testPreview('file:///config/xwechat_files/wxid_fixture/msg/file/2026-12/%E8%81%8A%E5%A4%A9%E9%99%84%E4%BB%B6%2001.txt');
+                }
+            });
+            testFrame.wantPNG=true;true
+        """)
+        requestDownload()
+        await wait("trusted pointer click delivered to mock remote menu"){await js("testFrame.trustedClicks===1")}
+        await wait("native menu image save without replacing clipboard"){
+            let dest=self.root.appendingPathComponent("saved.png")
+            guard let data=try? Data(contentsOf:dest),let image=NSBitmapImageRep(data:data) else{return false}
+            return image.pixelsWide==320 && image.pixelsHigh==240 && clip.board.changeCount==downloadRevision
+        }
+        _=await js("testFrame.wantPNG=false;true")
+        requestDownload()
+        await wait("native menu attachment to local destination via fingerprint"){
+            let dest=self.root.appendingPathComponent("saved-attachment.txt")
+            return (try? Data(contentsOf:dest))==Data("wxdesk-chat-file".utf8) && clip.board.changeCount==downloadRevision
+        }
+        guard !LocalPreview.supports("note.command"),!LocalPreview.supports("test.app"),LocalPreview.supports("报告.PDF") else{fail("preview types")}
+        requestDownload("在 Mac 预览")
+        await wait("Quick Look preview without replacing clipboard"){
+            guard let path=desktop.localPreview.item,desktop.localPreview.panel?.isVisible==true else{return false}
+            return (try? Data(contentsOf:path))==Data("wxdesk-chat-file".utf8) && clip.board.changeCount==downloadRevision
+        }
+        guard let path=desktop.localPreview.item else{fail("preview item")}
+        desktop.localPreview.close()
+        guard desktop.localPreview.item==nil,!FileManager.default.fileExists(atPath:path.path) else{fail("preview cleanup")}
+        guard await js("testFrame.sent.length===0") else{fail("local menu sent an unsolicited remote command")}
+        print("OK preview cleanup on close, trusted click without simulated remote commands")
+        await testMountedClipboard(desktop)
         app.click("lock")
         await wait("server lock"){await js("Boolean(document.querySelector('#gate:not([hidden]) #code-field:not([hidden])'))")}
         app.disconnect()

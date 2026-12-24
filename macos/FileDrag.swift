@@ -1,10 +1,11 @@
 import AppKit
+import CryptoKit
 import WebKit
 import UniformTypeIdentifiers
 
 // Hand the receiving application a file promise, never a URL with a credential.
 // Resolve it only after the user drops it, with the current WebKit session.
-private final class FileReceiver: NSObject, URLSessionTaskDelegate {
+class FileReceiver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session:URLSession, task:URLSessionTask, willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler:@escaping(URLRequest?) -> Void) {
         completionHandler(nil)
@@ -14,22 +15,31 @@ private final class FileReceiver: NSObject, URLSessionTaskDelegate {
 struct DeskAttachment {
     let name:String
     let url:URL
+    let fingerprint:String?
     init?(_ link:String, server:Endpoint) {
         guard let url=URL(string:link),server.permits(url),
-              let parts=URLComponents(url:url,resolvingAgainstBaseURL:false),
-              parts.percentEncodedPath=="/app/wxdesk/api/files/download",parts.fragment==nil,
-              let fields=parts.queryItems,fields.count==2,
+              var parts=URLComponents(url:url,resolvingAgainstBaseURL:false),
+              parts.percentEncodedPath=="/app/wxdesk/api/files/download",parts.fragment==nil else{return nil}
+        // Match URLSearchParams on the gateway, including form-encoded spaces.
+        parts.percentEncodedQuery=parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%20")
+        guard let fields=parts.queryItems,fields.count==2,
               let box=fields.first(where:{$0.name=="box"})?.value,["inbox","outbox"].contains(box),
-              let name=fields.first(where:{$0.name=="name"})?.value,
-              !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!name.hasPrefix("."),
-              name.utf8.count<=255, !name.contains(where:{"/\\:".contains($0)}),
-              name.rangeOfCharacter(from:.controlCharacters)==nil,
-              name.range(of:"[\\u2028-\\u202e\\u2066-\\u2069\\ufffd]",options:.regularExpression)==nil else {return nil}
-        self.name=name;self.url=url
+              let name=fields.first(where:{$0.name=="name"})?.value,MountedFolder.validName(name) else{return nil}
+        self.name=name;self.url=url;fingerprint=nil
+    }
+
+    // A remote clipboard URI is never an address to open. Keep only its
+    // filename and a digest for comparison against the NAS's live selection.
+    init?(clipboardURI:String,server:Endpoint){
+        guard let parsed=MountedFolder.parse(clipboardURI) else{return nil}
+        self.name=parsed.name
+        let path=parsed.path
+        self.url=server.base.appendingPathComponent("api/clipboard/file")
+        self.fingerprint=SHA256.hash(data:Data(path.utf8)).map{String(format:"%02x",$0)}.joined()
     }
 }
 
-@MainActor private final class AttachmentPromise: NSObject, NSFilePromiseProviderDelegate {
+@MainActor final class AttachmentPromise: NSObject, NSFilePromiseProviderDelegate {
     private weak var view:DeskWebView?
     private let file:DeskAttachment
     init(_ file:DeskAttachment, view:DeskWebView){ self.file=file;self.view=view }
@@ -41,8 +51,8 @@ struct DeskAttachment {
             catch {completionHandler(error)}
         }
     }
-    func write(_ destination:URL) async throws {
-        guard destination.isFileURL, let view,let server=view.server,view.isCurrent,
+    func request() async throws -> (URLRequest,URLSessionConfiguration) {
+        guard let view,let server=view.server,view.isCurrent,
               server.permits(file.url),let current=view.url,server.permits(current),
               current.path==server.base.path else {throw Notice("工作台已断开。")}
         let cookies=await view.configuration.websiteDataStore.httpCookieStore.allCookies()
@@ -52,17 +62,30 @@ struct DeskAttachment {
         let expected=server.isLANHTTP ? "wxdesk_lan_paired" : "__Secure-wxdesk_paired"
         #endif
         guard let cookie=cookies.first(where:{$0.name==expected && $0.isHTTPOnly && $0.isSecure == !server.isLANHTTP &&
-            $0.path=="/app/wxdesk/" && $0.domain.lowercased()==server.base.host?.lowercased()}),view.isCurrent else {
-            throw Notice("请重新连接工作台后拖出文件。")
+            $0.path=="/app/wxdesk/" && $0.domain.lowercased()==server.base.host?.lowercased()}),
+              view.isCurrent,view.server?.origin==server.origin,view.url==current else {
+            throw Notice("请重新连接工作台后获取文件。")
         }
         let cfg=URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies=false;cfg.httpCookieStorage=nil;cfg.urlCache=nil;cfg.urlCredentialStorage=nil
         if server.isLANHTTP {cfg.connectionProxyDictionary=[:]}
-        let session=URLSession(configuration:cfg,delegate:FileReceiver(),delegateQueue:nil)
-        defer {session.invalidateAndCancel()}
         var req=URLRequest(url:file.url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:60)
         req.setValue(cookie.name+"="+cookie.value,forHTTPHeaderField:"Cookie")
         req.setValue(server.origin,forHTTPHeaderField:"Origin")
+        req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        if let fingerprint=file.fingerprint {
+            req.httpMethod="POST"
+            req.setValue("1",forHTTPHeaderField:"X-Wxdesk")
+            req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            req.httpBody=try JSONSerialization.data(withJSONObject:["fingerprint":fingerprint])
+        }
+        return (req,cfg)
+    }
+    func write(_ destination:URL) async throws {
+        guard destination.isFileURL,let view else {throw Notice("工作台已断开。")}
+        let (req,cfg)=try await request()
+        let session=URLSession(configuration:cfg,delegate:FileReceiver(),delegateQueue:nil)
+        defer {session.invalidateAndCancel()}
         let (temporary,response)=try await session.download(for:req)
         defer {try? FileManager.default.removeItem(at:temporary)}
         guard view.isCurrent,let http=response as? HTTPURLResponse,http.statusCode==200,http.url==file.url,
@@ -75,12 +98,42 @@ struct DeskAttachment {
 }
 
 @MainActor private final class DragArea:NSView, NSDraggingSource {
-    var file:DeskAttachment?
+    var file:DeskAttachment? {didSet{if oldValue?.url != file?.url {anchor=nil}}}
     weak var desk:DeskWebView?
     private var anchor:NSPoint?
     override func resetCursorRects(){addCursorRect(bounds,cursor:.openHand)}
-    override func mouseDown(with event:NSEvent){anchor=event.locationInWindow}
-    override func mouseUp(with event:NSEvent){anchor=nil}
+    override func mouseDown(with event:NSEvent){
+        if event.modifierFlags.contains(.control){rightMouseDown(with:event);return}
+        anchor=event.clickCount==1 ? event.locationInWindow : nil
+    }
+    override func mouseUp(with event:NSEvent){
+        defer {anchor=nil}
+        guard let anchor,let file,let desk,superview===desk,
+              hypot(anchor.x-event.locationInWindow.x,anchor.y-event.locationInWindow.y)<3,
+              bounds.contains(convert(event.locationInWindow,from:nil)) else{return}
+        desk.copyFromHandle(file)
+    }
+    override func rightMouseDown(with event:NSEvent){
+        anchor=nil
+        guard let file,desk?.isCurrent==true else{return}
+        let menu=NSMenu()
+        let item=menu.addItem(withTitle:"复制文件到 Mac",action:#selector(copyFile(_:)),keyEquivalent:"")
+        item.target=self;item.representedObject=file.url
+        if LocalPreview.supports(file.name) {
+            let preview=menu.addItem(withTitle:"在 Mac 预览",action:#selector(previewFile(_:)),keyEquivalent:"")
+            preview.target=self;preview.representedObject=file.url
+        }
+        NSMenu.popUpContextMenu(menu,with:event,for:self)
+    }
+    @objc private func previewFile(_ item:NSMenuItem){
+        guard let file,let desk,superview===desk,item.representedObject as? URL == file.url else{return}
+        desk.clipboard.cancel()
+        desk.previewOnMac(file:file)
+    }
+    @objc private func copyFile(_ item:NSMenuItem){
+        guard let file,let desk,superview===desk,item.representedObject as? URL == file.url else{return}
+        desk.copyFromHandle(file)
+    }
     override func mouseDragged(with event:NSEvent){
         guard let anchor,hypot(anchor.x-event.locationInWindow.x,anchor.y-event.locationInWindow.y)>=3,
               let file,let desk,desk.isCurrent else{return}
@@ -106,6 +159,9 @@ struct DeskAttachment {
     weak var deskApp:DeskApp?
     var server:Endpoint?{deskApp?.endpoint}
     var isCurrent:Bool{deskApp?.web===self && deskApp?.quitting==false}
+    var copyingFiles=false
+    let localPreview=LocalPreview()
+    let mounted=MountedAccess()
     private var areas=[DragArea]()
     #if WXDESK_SMOKE
     var visibleHandles:Int {areas.count}
@@ -125,7 +181,8 @@ struct DeskAttachment {
                   (16...110).contains(w),(16...55).contains(h) else{continue}
             let rect=NSRect(x:x,y:isFlipped ? y : bounds.height-y-h,width:w,height:h)
             if count==areas.count {let area=DragArea();area.desk=self;areas.append(area);addSubview(area)}
-            let area=areas[count];area.file=file;area.frame=rect;area.toolTip="拖动「"+file.name+"」到 Finder"
+            let area=areas[count];area.file=file;area.frame=rect
+            area.toolTip="单击将「"+file.name+"」复制到 Mac，或拖到 Finder 直接保存"
             count+=1
         }
         while areas.count>count{areas.removeLast().removeFromSuperview()}
@@ -152,6 +209,16 @@ struct DeskAttachment {
 extension DeskApp {
     func installFileDrag(_ config:WKWebViewConfiguration){
         config.userContentController.add(DragBridge(),name:"wxdeskDrag")
+        let hint = """
+          (()=>{
+            const guide=document.getElementById('inbox-guide');
+            if(!guide)return;
+            for(const node of guide.childNodes)if(node.nodeType===Node.TEXT_NODE)
+              node.textContent=node.textContent.replace('点「下载」才会保存到本机。','点「下载」另存到本机。');
+            guide.append(' 单击「拖出」将文件复制到 Mac，可在 Finder 中粘贴。');
+          })();
+          """
+        config.userContentController.addUserScript(WKUserScript(source:hint,injectionTime:.atDocumentEnd,forMainFrameOnly:true))
     }
     func mountFileDrag(_ view:DeskWebView){view.deskApp=self}
 }

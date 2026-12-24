@@ -1,6 +1,6 @@
 // Standalone, disposable HTTP fixture for the TEST build of the macOS client.
 // Usage: node tests/mac-fixture.mjs /path/to/a/new/private/config.json
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import {
   closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -193,6 +193,14 @@ async function boot() {
   mkdirSync(join(shareRoot, '待发送'));
   writeFileSync(join(shareRoot, '收件', '测试附件.txt'), 'wxdesk-test', { flag: 'wx' });
   const internalPassword = randomBytes(32).toString('hex');
+  const fingerprint = createHash('sha256').update('/config/xwechat_files/wxid_fixture/msg/file/2026-12/聊天附件 01.txt').digest('hex');
+  await listen(createServer((req, res) => {
+    if(req.method!=='GET'||req.url!=='/file'||req.headers['x-wxdesk-fingerprint']!==fingerprint){
+      res.writeHead(404).end();return;
+    }
+    const bytes=Buffer.from('wxdesk-chat-file');
+    res.writeHead(200,{'Content-Length':bytes.length,'Content-Type':'application/octet-stream'}).end(bytes);
+  }), join(temp,'clipboard.sock'));
   const expected = 'Basic ' + Buffer.from('wxdesk:' + internalPassword).toString('base64');
   await listen(createServer((req, res) => {
     if (req.headers.authorization !== expected || req.url.split('?')[0] !== base + 'stream/') {
